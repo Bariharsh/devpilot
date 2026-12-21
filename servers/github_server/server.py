@@ -49,7 +49,7 @@ def summary(item):
 
 @mcp.tool()
 async def list_repositories(owner: Owner, page: Page = 1) -> dict[str, Any]:
-    """List public repositories for a user or organization, 10 per page, newest updates first."""
+    """List public repositories for an account. Pass only a username as owner. Returns 10 per page."""
     rows = await github(f"/users/{owner}/repos", sort="updated", per_page=10, page=page)
     return {"page": page, "repositories": [summary(row) for row in rows]}
 
@@ -74,12 +74,23 @@ async def list_issues(owner: Owner, repo: Repo, state: Literal["open", "closed",
 
 @mcp.tool()
 async def get_commit_history(owner: Owner, repo: Repo, page: Page = 1) -> dict[str, Any]:
-    """Read 10 recent commits per page on the default branch."""
+    """Read recent commits, 10 per page. For fastapi/fastapi pass owner="fastapi", repo="fastapi"."""
     rows = await github(repository_path(owner, repo) + "/commits", per_page=10, page=page)
     return {"page": page, "commits": [
         {"sha": row["sha"], "title": row["commit"]["message"].partition("\n")[0],
          "url": row["html_url"]} for row in rows
     ]}
+
+
+@mcp.tool()
+async def count_repository_files(owner: Owner, repo: Repo) -> dict[str, Any]:
+    """Count tracked files in all folders on a repository's default branch."""
+    path = repository_path(owner, repo)
+    tree = await github(f"{path}/git/trees/HEAD", recursive="1")
+    if tree["truncated"]:
+        raise ValueError("GitHub returned an incomplete tree. An exact count is unavailable.")
+    return {"repository": f"{owner}/{repo}", "tree_sha": tree["sha"],
+            "file_count": sum(entry["type"] == "blob" for entry in tree["tree"])}
 
 
 if __name__ == "__main__":
