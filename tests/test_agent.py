@@ -125,13 +125,13 @@ class AgentTests(IsolatedAsyncioTestCase):
                         "name": "list_repositories", "arguments": '{"owner":"octocat"}'}}]}
             return httpx.Response(200, request=request, json={
                 "id": "test", "object": "chat.completion", "created": 1,
-                "model": "llama-3.3-70b-versatile",
+                "model": "openai/gpt-oss-120b",
                 "choices": [{"index": 0, "message": message,
                              "finish_reason": "tool_calls" if len(requests) == 1 else "stop"}]})
 
         with patch.object(httpx.AsyncClient, "send", side_effect=send):
             self.assertEqual(await self.run_groq(), ("No repositories.", False))
-        self.assertEqual(requests[0]["model"], "llama-3.3-70b-versatile")
+        self.assertEqual(requests[0]["model"], "openai/gpt-oss-120b")
         self.assertEqual(requests[1]["messages"][-1]["tool_call_id"], "abc")
         self.session.call_tool.assert_awaited_once_with("list_repositories", {"owner": "octocat"})
 
@@ -145,3 +145,14 @@ class AgentTests(IsolatedAsyncioTestCase):
         self.assertTrue(failed)
         self.assertIn("rejected", answer)
         self.assertNotIn("fake-test-key", answer)
+
+    @patch("client.agent.groq_key", return_value="fake-test-key")
+    async def test_groq_unavailable_model(self, key):
+        async def missing(request, **kwargs):
+            return httpx.Response(404, request=request, json={"error": {"code": "model_not_found"}})
+
+        with patch.object(httpx.AsyncClient, "send", side_effect=missing):
+            answer, failed = await ask(self.session, self.tools, "List repos", "old-model", lambda _: None)
+        self.assertTrue(failed)
+        self.assertIn("old-model", answer)
+        self.assertIn("--model", answer)

@@ -69,7 +69,7 @@ async def ask(session, tools, question, model, log, *, provider="groq"):
         key = groq_key()
         if not key:
             return "Set GROQ_API_KEY in devpilot/.env or use --provider ollama.", True
-        model = model or "llama-3.3-70b-versatile"
+        model = model or "openai/gpt-oss-120b"
         llm = ChatGroq(model=model, api_key=key, temperature=0, timeout=60, max_retries=1)
     elif provider == "ollama":
         model = model or "llama3.2"
@@ -121,6 +121,8 @@ async def ask(session, tools, question, model, log, *, provider="groq"):
         return "Groq rate limit reached. Retry later or use --provider ollama.", True
     except groq.APIConnectionError:
         return "Could not reach Groq. Check your connection and retry.", True
+    except groq.NotFoundError:
+        return f"Groq model {model} is unavailable. Choose an active model with --model.", True
     except groq.APIError:
         return "Groq request failed. Check the model name and tool-calling support.", True
     except ResponseError as exc:

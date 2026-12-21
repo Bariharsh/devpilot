@@ -76,7 +76,7 @@ directory, run `cp -n .env.example .env` and set `GROQ_API_KEY` in the local
 out of prompts, screenshots and commits.
 
 By default, `--ask` sends your question, tool schemas and public GitHub results
-to Groq using `llama-3.3-70b-versatile`. Requests count against your Groq quota.
+to Groq using `openai/gpt-oss-120b`. Requests count against your Groq quota.
 To keep model inference local, run Ollama and use `--provider ollama`
 (default model `llama3.2`). Use `--model` to override either provider's model.
 
