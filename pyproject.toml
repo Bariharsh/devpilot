@@ -12,4 +12,7 @@ dependencies = [
     "langchain-core>=1,<2",
     "ollama>=0.6,<1",
     "jsonschema>=4,<5",
+    "langchain-groq>=1,<2",
+    "groq>=1.7.0",
+    "python-dotenv>=1.2.4",
 ]

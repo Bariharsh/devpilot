@@ -28,7 +28,7 @@ class AgentTests(IsolatedAsyncioTestCase):
                       for name in ["list_repositories", "create_issue"]]
 
     async def run_agent(self):
-        return await ask(self.session, self.tools, "List repos", "test", lambda _: None)
+        return await ask(self.session, self.tools, "List repos", "test", lambda _: None, provider="ollama")
 
     async def test_round_trip(self):
         self.generate.side_effect = [reply("list_repositories"), reply(content="No repositories.")]
@@ -100,3 +100,59 @@ class AgentTests(IsolatedAsyncioTestCase):
         self.assertIn("Correction limit", answer)
         self.assertEqual(self.generate.await_count, 2)
         self.session.call_tool.assert_not_awaited()
+
+    async def run_groq(self):
+        return await ask(self.session, self.tools, "List repos", None, lambda _: None)
+
+    @patch("client.agent.groq_key", return_value="")
+    async def test_missing_key(self, key):
+        answer, failed = await self.run_groq()
+        self.assertTrue(failed)
+        self.assertIn("GROQ_API_KEY", answer)
+        self.session.call_tool.assert_not_awaited()
+
+    @patch("client.agent.groq_key", return_value="fake-test-key")
+    async def test_groq_tool_round_trip(self, key):
+        import json
+        requests = []
+
+        async def send(request, **kwargs):
+            requests.append(json.loads(request.content))
+            message = {"role": "assistant", "content": "No repositories."}
+            if len(requests) == 1:
+                message = {"role": "assistant", "content": None, "tool_calls": [{
+                    "id": "abc", "type": "function", "function": {
+                        "name": "list_repositories", "arguments": '{"owner":"octocat"}'}}]}
+            return httpx.Response(200, request=request, json={
+                "id": "test", "object": "chat.completion", "created": 1,
+                "model": "openai/gpt-oss-120b",
+                "choices": [{"index": 0, "message": message,
+                             "finish_reason": "tool_calls" if len(requests) == 1 else "stop"}]})
+
+        with patch.object(httpx.AsyncClient, "send", side_effect=send):
+            self.assertEqual(await self.run_groq(), ("No repositories.", False))
+        self.assertEqual(requests[0]["model"], "openai/gpt-oss-120b")
+        self.assertEqual(requests[1]["messages"][-1]["tool_call_id"], "abc")
+        self.session.call_tool.assert_awaited_once_with("list_repositories", {"owner": "octocat"})
+
+    @patch("client.agent.groq_key", return_value="fake-test-key")
+    async def test_groq_auth_error(self, key):
+        async def reject(request, **kwargs):
+            return httpx.Response(401, request=request, json={"error": "fake-test-key"})
+
+        with patch.object(httpx.AsyncClient, "send", side_effect=reject):
+            answer, failed = await self.run_groq()
+        self.assertTrue(failed)
+        self.assertIn("rejected", answer)
+        self.assertNotIn("fake-test-key", answer)
+
+    @patch("client.agent.groq_key", return_value="fake-test-key")
+    async def test_groq_unavailable_model(self, key):
+        async def missing(request, **kwargs):
+            return httpx.Response(404, request=request, json={"error": {"code": "model_not_found"}})
+
+        with patch.object(httpx.AsyncClient, "send", side_effect=missing):
+            answer, failed = await ask(self.session, self.tools, "List repos", "old-model", lambda _: None)
+        self.assertTrue(failed)
+        self.assertIn("old-model", answer)
+        self.assertIn("--model", answer)
