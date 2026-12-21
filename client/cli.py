@@ -10,7 +10,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
-async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model="llama3.2"):
+async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider="groq"):
     def log(message):
         if trace:
             print(message, file=sys.stderr)
@@ -38,7 +38,7 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                         from .agent import ask
                     else:
                         from agent import ask
-                    return await ask(session, tools, question, model, log)
+                    return await ask(session, tools, question, model, log, provider=provider)
                 if not tool:
                     return {t.name: t.description for t in tools}, False
                 if tool not in available:
@@ -59,8 +59,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", action="store_true", help="Show MCP steps on stderr")
     parser.add_argument("--schema", action="store_true", help="Show a tool's input schema without running it")
-    parser.add_argument("--ask", help="Ask a local Ollama model about public GitHub data")
-    parser.add_argument("--model", default="llama3.2", help="Local Ollama model for --ask")
+    parser.add_argument("--ask", help="Ask about public GitHub data using Groq by default")
+    parser.add_argument("--provider", choices=["groq", "ollama"], default="groq",
+                        help="Groq sends questions and tool results to the cloud. Ollama runs locally.")
+    parser.add_argument("--model", help="Override the selected provider's default model")
     parser.add_argument("tool", nargs="?")
     parser.add_argument("arguments", nargs="?", type=json.loads, default=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -72,6 +74,6 @@ if __name__ == "__main__":
     if not isinstance(arguments, dict):
         parser.error("Arguments must be a JSON object.")
     output, failed = asyncio.run(run(args.tool, arguments, trace=args.trace, schema=args.schema,
-                                     question=args.ask, model=args.model))
+                                     question=args.ask, model=args.model, provider=args.provider))
     print(output if args.ask else json.dumps(output, indent=2, ensure_ascii=False))
     sys.exit(int(failed))

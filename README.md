@@ -2,7 +2,7 @@
 
 Explore GitHub from a read-only MCP server and a Python command-line client.
 Direct tool calls work without an LLM or a token for public repositories.
-Natural language questions use LangChain and a local Ollama model.
+Natural language questions use LangChain and Groq by default, with local Ollama available.
 
 ## Try it
 
@@ -68,13 +68,21 @@ Compare the last step in each trace.
 The trace summarizes SDK operations on stderr and leaves JSON results on stdout.
 It adds an explicit discovery step before calls so you can see which tools the server advertises.
 
-## Lab 2 — Let a local model select a tool
+## Lab 2 — Choose a model provider
 
-From the devpilot directory, run the following with Ollama running locally and
-`llama3.2` installed. Use `ollama list` to check available models.
+For Groq, [create an API key](https://console.groq.com/keys). From the devpilot
+directory, run `cp -n .env.example .env` and set `GROQ_API_KEY` in the local
+`.env` file. An exported environment variable takes precedence. Keep your key
+out of prompts, screenshots and commits.
+
+By default, `--ask` sends your question, tool schemas and public GitHub results
+to Groq using `llama-3.3-70b-versatile`. Requests count against your Groq quota.
+To keep model inference local, run Ollama and use `--provider ollama`
+(default model `llama3.2`). Use `--model` to override either provider's model.
 
 ```bash
 uv run python -m client.cli --trace --ask "What is the default branch of octocat/Hello-World?"
+uv run python -m client.cli --provider ollama --ask "How many files are in octocat/Hello-World?"
 ```
 
 If your terminal is already inside devpilot/client, use this form.
@@ -87,8 +95,8 @@ Follow the trace alongside [agent.py](client/agent.py).
 
 1. The MCP client discovers tools. `mcp_tool()` wraps each of five allowed tools as a
    LangChain `StructuredTool` using its original JSON input schema.
-2. LangChain's `create_agent()` runs the model and tool loop. `ChatOllama`
-   sends the question and tool definitions to the local model. The
+2. LangChain's `create_agent()` runs the model and tool loop. `ChatGroq` or `ChatOllama`
+   sends the question and tool definitions to the selected model. The
    `check_calls` middleware checks each batch before any tool in it runs.
 3. Each wrapper calls `session.call_tool()` on the existing MCP session.
    LangChain sends the results back to the model for the next step.
@@ -97,10 +105,8 @@ Follow the trace alongside [agent.py](client/agent.py).
    before relying on repository facts. Models can skip tools or make mistakes.
 
 Each question starts a fresh session. Agent mode omits GITHUB_TOKEN even if set.
-GitHub receives public API requests. Ollama receives the question and results
-at 127.0.0.1:11434. Use an installed local tool-calling model with `--model`.
-Large responses may exceed the model's context window. Start with a single
-repository and a short question. Direct tool commands still work without Ollama.
+GitHub receives public API requests. Direct MCP tool commands work without
+either model provider or a Groq key.
 
 ## Lab 3 — Repair tool arguments and count files
 
