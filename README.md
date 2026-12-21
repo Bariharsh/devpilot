@@ -1,0 +1,103 @@
+# DevPilot
+
+Explore GitHub from a read-only MCP server and a Python command-line client.
+Direct tool calls work without an LLM or a token for public repositories.
+Natural language questions use LangChain and a local Ollama model.
+
+## Try it
+
+Run these commands from the devpilot directory with uv installed.
+
+```bash
+uv sync --locked
+uv run python -m client.cli
+uv run python -m client.cli get_repository_details '{"owner":"octocat","repo":"Hello-World"}'
+uv run python -m client.cli list_repositories '{"owner":"octocat"}'
+uv run python -m client.cli list_issues '{"owner":"octocat","repo":"Hello-World","state":"closed","page":1}'
+uv run python -m client.cli get_commit_history '{"owner":"octocat","repo":"Hello-World"}'
+```
+
+The client launches the server automatically. Each command creates a new session.
+For authenticated requests, set GITHUB_TOKEN in the environment with only the
+read permissions you need. Keep tokens out of source files and tool arguments.
+The repository listing is public even when authenticated.
+
+## Follow a request
+
+1. Open [client/cli.py](client/cli.py). The client starts the server in a child
+   process. Standard input and output carry MCP messages. Logs go to stderr.
+2. Find `session.initialize()`. The two sides agree on a protocol version
+   and exchange capabilities before the first tool request.
+3. Run the client without arguments. It calls `list_tools()` and prints the
+   names and descriptions advertised by the server. To inspect the schema for one tool,
+   run `uv run python -m client.cli --schema list_issues`.
+4. Run the issues command. The client sends the tool name and JSON arguments
+   through `call_tool()`. Look for the matching `@mcp.tool()` in
+   [server.py](servers/github_server/server.py). The SDK validates the inputs,
+   then the handler sends an HTTP GET to GitHub and filters out pull requests.
+5. Change the page to 0. The SDK should reject the input before GitHub is called.
+   Compare this with requesting a missing repository, which reaches GitHub.
+
+## Offline tests
+
+```bash
+uv run python -m unittest -v
+```
+
+The tests cover issue filtering, pagination arguments, invalid repository names,
+access errors and commit titles. Live examples require internet access and count
+against GitHub API rate limits. Issue pages can be short or empty because GitHub
+paginates before DevPilot filters out pull requests.
+
+## Lab 1 — Watch a session
+
+Run each command from the devpilot directory. The first two work offline.
+
+```bash
+uv run python -m client.cli --trace --schema list_issues
+uv run python -m client.cli --trace list_issues '{}'
+uv run python -m client.cli --trace list_issues '{"owner":"octocat","repo":"Hello-World"}'
+```
+
+Compare the last step in each trace.
+
+- Schema inspection stops after `tools/list`. Find the required fields and the default for `state`.
+- The empty object reaches `tools/call`. The server rejects it before calling GitHub. An error exit is expected.
+- Valid arguments let the server request issues from GitHub.
+
+The trace summarizes SDK operations on stderr and leaves JSON results on stdout.
+It adds an explicit discovery step before calls so you can see which tools the server advertises.
+
+## Lab 2 — Let a local model select a tool
+
+From the devpilot directory, run the following with Ollama running locally and
+`llama3.2` installed. Use `ollama list` to check available models.
+
+```bash
+uv run python -m client.cli --trace --ask "What is the default branch of octocat/Hello-World?"
+```
+
+If your terminal is already inside devpilot/client, use this form.
+
+```bash
+uv run cli.py --trace --ask "What is the default branch of octocat/Hello-World?"
+```
+
+Follow the trace alongside [agent.py](client/agent.py).
+
+1. The MCP client discovers tools. `mcp_tool()` wraps each allowed tool as a
+   LangChain `StructuredTool` using its original JSON input schema.
+2. LangChain's `create_agent()` runs the model and tool loop. `ChatOllama`
+   sends the question and tool definitions to the local model. The
+   `check_calls` middleware checks each batch before any tool in it runs.
+3. Each wrapper calls `session.call_tool()` on the existing MCP session.
+   LangChain sends the results back to the model for the next step.
+   One question can trigger up to four calls, including parallel requests.
+4. The model returns text. Check for a successful tools/call in the trace
+   before relying on repository facts. Models can skip tools or make mistakes.
+
+Each question starts a fresh session. Agent mode omits GITHUB_TOKEN even if set.
+GitHub receives public API requests. Ollama receives the question and results
+at 127.0.0.1:11434. Use an installed local tool-calling model with `--model`.
+Large responses may exceed the model's context window. Start with a single
+repository and a short question. Direct tool commands still work without Ollama.
