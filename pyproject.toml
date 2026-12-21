@@ -11,4 +11,5 @@ dependencies = [
     "langchain-ollama>=1,<2",
     "langchain-core>=1,<2",
     "ollama>=0.6,<1",
+    "jsonschema>=4,<5",
 ]

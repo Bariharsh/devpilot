@@ -85,7 +85,7 @@ uv run cli.py --trace --ask "What is the default branch of octocat/Hello-World?"
 
 Follow the trace alongside [agent.py](client/agent.py).
 
-1. The MCP client discovers tools. `mcp_tool()` wraps each allowed tool as a
+1. The MCP client discovers tools. `mcp_tool()` wraps each of five allowed tools as a
    LangChain `StructuredTool` using its original JSON input schema.
 2. LangChain's `create_agent()` runs the model and tool loop. `ChatOllama`
    sends the question and tool definitions to the local model. The
@@ -101,3 +101,25 @@ GitHub receives public API requests. Ollama receives the question and results
 at 127.0.0.1:11434. Use an installed local tool-calling model with `--model`.
 Large responses may exceed the model's context window. Start with a single
 repository and a short question. Direct tool commands still work without Ollama.
+
+## Lab 3 — Repair tool arguments and count files
+
+From devpilot/client, compare agent mode with a direct call.
+
+```bash
+uv run cli.py --trace --ask "How many files are in Bariharsh/vetra?"
+uv run cli.py count_repository_files '{"owner":"Bariharsh","repo":"vetra"}'
+uv run cli.py --trace --ask "Show me recent commits in fastapi/fastapi"
+```
+
+The server requests the recursive Git tree at HEAD. It counts tracked blob
+entries, including symlinks, and excludes directories and submodules. A
+truncated tree raises an error because it cannot give an exact count.
+
+In agent mode, [prepare](client/arguments.py) uses the discovered tool schema.
+When both fields contain `fastapi/fastapi`, it splits the full name into
+`owner="fastapi"` and `repo="fastapi"`. It also converts a numeric page
+string to an integer. A conflicting owner or a schema error returns feedback
+to the model before any network request to GitHub. One correction is allowed
+per question within the four-call budget. GitHub errors still stop execution.
+Direct calls always use the server's original validation.

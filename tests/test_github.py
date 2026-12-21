@@ -29,3 +29,18 @@ class GitHubTests(IsolatedAsyncioTestCase):
         with patch.object(server, "github", return_value=[commit]):
             result = await server.get_commit_history("example", "demo")
             self.assertEqual(result["commits"][0]["title"], "Fix bug")
+
+    async def test_count_nested_files_and_symlinks(self):
+        tree = {"sha": "abc", "truncated": False, "tree": [
+            {"type": "tree"}, {"type": "blob", "path": "src/main.py"},
+            {"type": "blob", "mode": "120000"}, {"type": "commit"},
+        ]}
+        with patch.object(server, "github", return_value=tree) as get:
+            result = await server.count_repository_files("Bariharsh", "vetra")
+            get.assert_awaited_once_with("/repos/Bariharsh/vetra/git/trees/HEAD", recursive="1")
+            self.assertEqual(result["file_count"], 2)
+
+    async def test_count_rejects_partial_tree(self):
+        with patch.object(server, "github", return_value={"truncated": True}):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                await server.count_repository_files("example", "large")

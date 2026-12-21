@@ -61,3 +61,42 @@ class AgentTests(IsolatedAsyncioTestCase):
         self.assertTrue(failed)
         self.assertIn("rate limit", answer)
         self.generate.assert_awaited_once()
+
+    async def test_repair_duplicated_full_name(self):
+        schema = {"type": "object", "required": ["owner", "repo"], "properties": {
+            "owner": {"type": "string"}, "repo": {"type": "string"}, "page": {"type": "integer"}}}
+        self.tools.append(SimpleNamespace(name="get_commit_history", description="test", input_schema=schema))
+        request = reply("get_commit_history")
+        request.generations[0].message.tool_calls[0]["args"] = {
+            "owner": "fastapi/fastapi", "repo": "fastapi/fastapi", "page": "1"}
+        self.generate.side_effect = [request, reply(content="Done")]
+        self.assertEqual(await self.run_agent(), ("Done", False))
+        self.session.call_tool.assert_awaited_once_with(
+            "get_commit_history", {"owner": "fastapi", "repo": "fastapi", "page": 1})
+
+    async def test_wrong_tool_then_file_count(self):
+        self.tools[0].input_schema["properties"]["owner"]["pattern"] = "^[A-Za-z]+$"
+        self.tools.append(SimpleNamespace(name="count_repository_files", description="count",
+            input_schema={"type": "object", "properties": {"owner": {}, "repo": {}}}))
+        first = reply("list_repositories")
+        first.generations[0].message.tool_calls[0]["args"] = {"owner": "Bariharsh/vetra"}
+        second = reply("count_repository_files")
+        second.generations[0].message.tool_calls[0]["args"] = {"repo": "Bariharsh/vetra"}
+        self.generate.side_effect = [first, second, reply(content="82 files")]
+        self.session.call_tool.return_value.structured_content = {"file_count": 82}
+        self.assertEqual(await self.run_agent(), ("82 files", False))
+        self.session.call_tool.assert_awaited_once_with(
+            "count_repository_files", {"owner": "Bariharsh", "repo": "vetra"})
+
+    async def test_conflicting_owner_stops_after_one_retry(self):
+        self.tools.append(SimpleNamespace(name="get_repository_details", description="test",
+            input_schema={"type": "object", "properties": {"owner": {}, "repo": {}}}))
+        request = reply("get_repository_details")
+        request.generations[0].message.tool_calls[0]["args"] = {
+            "owner": "other", "repo": "fastapi/fastapi"}
+        self.generate.side_effect = lambda *a, **kw: request.model_copy(deep=True)
+        answer, failed = await self.run_agent()
+        self.assertTrue(failed)
+        self.assertIn("Correction limit", answer)
+        self.assertEqual(self.generate.await_count, 2)
+        self.session.call_tool.assert_not_awaited()
