@@ -1,4 +1,4 @@
-"""Bounded, read-only access to one user-selected POSIX project directory."""
+"""Bounded access to one user-selected POSIX project directory."""
 import os
 import stat
 import weakref
@@ -10,7 +10,12 @@ MAX_ENTRIES = 5000
 MAX_DEPTH = 16
 SKIP = {"venv", "node_modules", "__pycache__", "vendor", "dist", "build", "target", "coverage"}
 SENSITIVE = ("secret", "credential", "password", "private_key", "id_rsa", "id_ed25519", "token", ".env")
-EXTENSIONS = set("py pyi js jsx ts tsx mjs cjs go rs java c cpp h hpp cs rb php swift kt sh html css scss sql md rst txt toml yaml yml json vue svelte".split())
+EXTENSIONS = set(
+    "py pyi js jsx ts tsx mjs cjs go rs java c cpp h hpp cs rb php swift kt sh html css scss "
+    "sql md rst txt toml yaml yml json vue svelte ipynb dart gradle kts scala lua r pl ex exs "
+    "csproj xml svg htm sass less graphql proto ini cfg conf properties bash zsh bat ps1 m mdx "
+    "tex tf hcl sol zig cxx cc".split()
+)
 
 
 def allowed(name):
@@ -21,7 +26,7 @@ def allowed(name):
 
 
 def source(name):
-    return name in {"Dockerfile", "Makefile"} or Path(name).suffix[1:].lower() in EXTENSIONS
+    return name in {"Dockerfile", "Makefile", "CMakeLists.txt", "Jenkinsfile", "Procfile", "Gemfile", "Rakefile", "go.mod", "go.sum"} or Path(name).suffix[1:].lower() in EXTENSIONS
 
 
 def parts(path):
@@ -58,22 +63,34 @@ class Workspace:
         finally:
             os.close(fd)
 
+    def names(self, path):
+        if os.path.isabs(path):
+            try:
+                path = str(Path(path).relative_to(self.root))
+            except ValueError:
+                raise ValueError("Path is outside the selected workspace.") from None
+        return parts(path)
+
     def read(self, path):
-        names = parts(path)
+        names = self.names(path)
         if not names or not source(names[-1]):
             raise ValueError("Expected a supported source or documentation file.")
         with self.directory(names[:-1]) as parent:
-            info = os.stat(names[-1], dir_fd=parent, follow_symlinks=False)
+            return self.read_at(parent, names[-1])
+
+    @staticmethod
+    def read_at(parent, name):
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Links and special files are excluded.")
+        if info.st_size > MAX_BYTES:
+            raise ValueError("File exceeds 256 KiB.")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(name, flags, dir_fd=parent), "rb") as stream:
+            info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("Links and special files are excluded.")
-            if info.st_size > MAX_BYTES:
-                raise ValueError("File exceeds 256 KiB.")
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open(names[-1], flags, dir_fd=parent), "rb") as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError("Links and special files are excluded.")
-                data = stream.read(MAX_BYTES + 1)
+            data = stream.read(MAX_BYTES + 1)
         if len(data) > MAX_BYTES:
             raise ValueError("File exceeds 256 KiB.")
         if b"\0" in data:
@@ -85,7 +102,7 @@ class Workspace:
 
     def walk(self, path="", depth=MAX_DEPTH):
         """Return relative entries plus a signal when the traversal budget runs out."""
-        base = parts(path)
+        base = self.names(path)
         pending = [base]
         entries = []
         remaining = MAX_ENTRIES

@@ -64,7 +64,7 @@ class CodebaseTests(IsolatedAsyncioTestCase):
             catalog = await discover(session, info)
             self.assertIn("codebase://tree", catalog["resources"])
             tools = {t.name for t in (await session.list_tools()).tools}
-            self.assertEqual(len(tools), 6)
+            self.assertEqual(len(tools), 8)
             self.assertNotIn("create_issue", tools)
             self.assertEqual((await call("list_directory", path="src/"))["paths"], ["src/app.py"])
             self.assertIn("src/app.py", (await call("get_project_structure"))["paths"])
@@ -102,3 +102,63 @@ class CodebaseTests(IsolatedAsyncioTestCase):
         self.assertEqual(result, "src/app.py:3")
         self.assertIn("src/app.py", model.await_args.args[0][-1].content)
         self.assertNotIn("create_issue", str(model.await_args.kwargs["tools"]))
+
+    async def test_review_changes(self):
+        path = self.root / "src/app.py"
+        original = path.read_text()
+        path.chmod(0o750)
+        async with connect(workspace=self.root) as (session, info):
+            args = {"path": str(path), "old_text": "'hello'", "new_text": "'hi'"}
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value=""):
+                cancelled = await session.call_tool("edit_file", args)
+            self.assertEqual(cancelled.structured_content["status"], "cancelled")
+            self.assertEqual(path.read_text(), original)
+            with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="APPLY"):
+                changed = await session.call_tool("edit_file", args)
+                self.assertFalse(changed.is_error, str(changed))
+                self.assertEqual(path.read_text(), original.replace("'hello'", "'hi'"))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o750)
+                created = await session.call_tool("edit_file", {
+                    "path": "new.md", "new_text": "Documentation", "create": True})
+                self.assertFalse(created.is_error, str(created))
+                self.assertEqual((self.root/"new.md").read_text(), "Documentation")
+                for denied in ("../outside.py", "escape/outside.py", "link.py", ".env", "new.md"):
+                    result = await session.call_tool("edit_file", {
+                        "path": denied, "new_text": "wrong", "create": True})
+                    self.assertTrue(result.is_error, str(result))
+                self.assertEqual(self.outside.read_text(), "hidden")
+                self.assertEqual((self.root/"new.md").read_text(), "Documentation")
+
+    def test_conflicts(self):
+        from servers.codebase_server.edits import plan, apply
+        path = self.root / "src/app.py"
+        with self.assertRaises(ValueError):
+            plan(self.workspace, "src/app.py", "greet", "say", False)
+        change = plan(self.workspace, "src/app.py", "hello", "hey", False)
+        path.write_text("User edit")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            apply(self.workspace, change)
+        self.assertEqual(path.read_text(), "User edit")
+
+    async def test_fake_call_fallback(self):
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_ollama import ChatOllama
+
+        (self.root / "connection.py").write_text("from mcp import ClientSession\n# GitHub server")
+        fake = AIMessage(content='find_function("github mcp server session") No results found.')
+        with patch.object(ChatOllama, "_agenerate", return_value=ChatResult(
+                generations=[ChatGeneration(message=fake)])):
+            result, failed = await run(workspace=self.root, question="github mcp server session")
+        self.assertFalse(failed)
+        self.assertIn("connection.py", result)
+        self.assertNotIn("No results found", result)
+
+    def test_model_boolean_repair(self):
+        from client.arguments import prepare
+        schema = {"properties": {"create": {"type": "boolean"}, "new_text": {"type": "string"}}}
+        args, error = prepare({"create": "false", "new_text": "true"}, schema)
+        self.assertIsNone(error)
+        self.assertIs(args["create"], False)
+        self.assertEqual(args["new_text"], "true")
+        self.assertIsNotNone(prepare({"create": "yes"}, schema)[1])

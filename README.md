@@ -397,7 +397,7 @@ uv run cli.py --workspace .. --prompt explain_project
 2. [connection.py](client/connection.py) starts `servers.codebase_server.server`
    over stdio from DevPilot's own directory. The workspace is passed once
    through the subprocess environment. Tool arguments cannot change it.
-3. [server.py](servers/codebase_server/server.py) registers six tools, a static
+3. [server.py](servers/codebase_server/server.py) registers eight tools, a static
    resource, a Python module resource template and an onboarding prompt.
 4. [agent.py](client/agent.py) handles shortcuts directly. For natural
    language questions LangChain gives the model the local tools' schemas.
@@ -420,8 +420,8 @@ uv run cli.py --workspace .. --ask "Where is ask defined? Cite the file and line
   `--provider groq` explicitly sends questions and selected source results
   to Groq. Named threads can store snippets in unencrypted SQLite and are
   separated by workspace and provider. Use temporary chat for sensitive work.
-- Select a trusted project folder on Linux. There is no file editing, command
-  execution, GitHub authentication or HTTP mode in the local server.
+- Select a trusted project folder on Linux. The local server supports reviewed text edits. It does not run shell commands,
+  authenticate to GitHub or expose a local HTTP endpoint.
   Only supported source and documentation formats are readable.
   Hidden names, common secret filenames, build outputs, virtual environments,
   symlinks, multi-link files and special files are excluded. Filters do not
@@ -433,3 +433,45 @@ uv run cli.py --workspace .. --ask "Where is ask defined? Cite the file and line
 - Dependency inspection reads pyproject.toml, requirements.txt and package.json
   in the selected directory. It does not install packages or resolve transitive
   versions. The Python module resource returns the first excerpt only.
+
+## Working on a different local project
+
+From devpilot/client, pass the directory you want to work on. Relative paths
+start at the terminal's current directory. Quote paths containing spaces.
+
+```bash
+uv run cli.py --workspace "/absolute/path/to/My Project" --chat --trace
+```
+
+The server runs from DevPilot and reads the selected project's current files.
+Use /exit and start a new session with another path to switch projects.
+Both project-relative and absolute paths inside the selected folder work.
+The workspace boundary and excluded files still apply.
+
+- `/find ask` looks for a Python definition by identifier.
+- `/locate github mcp server session` ranks source excerpts by keywords in
+  paths, lines and files. This is lexical matching. Try it on DevPilot itself.
+- `/search ClientSession` finds literal occurrences.
+- A question such as “Where is the MCP session initialized?” goes through the model.
+  When it prints a simulated tool call or skips tool use, the client can run
+  locate_code and request an answer grounded in real excerpts.
+
+### Edit files with an approval preview
+
+Ask for a change in chat, or use a direct JSON draft to bypass the model:
+
+```text
+/edit {"path":"notes.md","create":true,"new_text":"First draft.\n"}
+/edit {"path":"notes.md","old_text":"First draft.","new_text":"Reviewed draft."}
+/read notes.md
+```
+
+The terminal shows the workspace and a unified diff with quoted lines so that
+whitespace is visible. Type APPLY to approve this single change. Enter or a
+noninteractive session cancels. Existing files require exactly one old_text
+match. A new file requires an existing parent and a previously unused name.
+The server rechecks contents after approval and stages the replacement in the
+same directory. Edits replace the file inode and preserve ordinary mode bits.
+Review the diff before approving. No automatic deletion or shell command is
+available. Local mode defaults to Ollama. Explicit Groq use sends matching
+source excerpts to the cloud. File name filters cannot detect embedded secrets.

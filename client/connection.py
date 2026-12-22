@@ -39,6 +39,18 @@ async def progress(current, total, message):
 async def elicit(context, params):
     if not sys.stdin.isatty() or getattr(params, "mode", "form") != "form":
         return types.ElicitResult(action="decline")
+    schema = params.requested_schema
+    if "apply_change" in schema.get("properties", {}):
+        # Escape terminal control characters while retaining the diff line layout.
+        preview = "".join(c if c == "\n" or c.isprintable() else ascii(c) for c in params.message)
+        print(preview, file=sys.stderr)
+        try:
+            confirmed = input("Type APPLY to write this change, or Enter to cancel> ").strip()
+        except EOFError:
+            confirmed = ""
+        if confirmed.casefold() != "apply":
+            return types.ElicitResult(action="cancel")
+        return types.ElicitResult(action="accept", content={"apply_change": True})
     print(json.dumps(params.message), file=sys.stderr)
     value = input("Focus (blank cancels)> ").strip()
     if not value:

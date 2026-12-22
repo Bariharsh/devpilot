@@ -9,12 +9,20 @@ from typing import Annotated, Any
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from pydantic import Field
+from mcp.server.mcpserver import Context
+from pydantic import BaseModel, Field
+
+from . import edits
+from .search import locate
 
 from .workspace import Workspace
 
 Page = Annotated[int, Field(ge=1)]
 Result = dict[str, Any]
+
+
+class Approval(BaseModel):
+    apply_change: bool
 
 
 def build_server(root):
@@ -114,7 +122,31 @@ def build_server(root):
     @local_tool
     def find_function(function_name: str, path: str = "") -> Result:
         """Locate Python definitions and methods. Pass function_name as the bare identifier, without parentheses."""
+        if not function_name.isidentifier():
+            return locate(workspace, function_name, path)
         return scan(function_name, path, True, True)
+
+    @local_tool
+    def locate_code(query: str, path: str = "") -> Result:
+        """Locate concepts described in natural language using ranked keyword matches."""
+        return locate(workspace, query, path)
+
+    @mcp.tool()
+    async def edit_file(path: str, new_text: str, ctx: Context,
+                        old_text: str = "", create: bool = False) -> Result:
+        """Replace a unique exact old_text or create a new file with create=true. Requires terminal approval."""
+        if not ctx.client_capabilities or not ctx.client_capabilities.elicitation:
+            raise ToolError("Editing requires an interactive client with approval support.")
+        try:
+            change = edits.plan(workspace, path, old_text, new_text, create)
+            message = f"Workspace: {str(workspace.root)!r}\n{change.preview()}"
+            answer = await ctx.elicit(message, Approval)
+            if answer.action != "accept" or not answer.data.apply_change:
+                return {"status": "cancelled", "path": change.path}
+            edits.apply(workspace, change)
+            return {"status": "created" if create else "updated", "path": change.path}
+        except ValueError as error:
+            raise ToolError(str(error)) from None
 
     @local_tool
     def get_dependencies(path: str = "") -> Result:
