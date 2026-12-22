@@ -55,6 +55,11 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
     if authenticated and agent_mode:
         print(f"Authenticated GitHub data may be sent to {provider}.", file=sys.stderr)
 
+    async def post_issue(draft):
+        # Each approved draft gets its own short-lived server and one-use approval.
+        return await run("create_issue", draft, trace=trace, authenticated=True)
+
+    issue_handler = post_issue if authenticated and agent_mode else None
     server = StdioServerParameters(
         command=sys.executable, args=["-m", "servers.github_server.server"],
         cwd=ROOT,
@@ -78,13 +83,15 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                         from .chat import chat
                     else:
                         from chat import chat
-                    return await chat(session, tools, model, log, provider, thread_id, authenticated=authenticated)
+                    return await chat(session, tools, model, log, provider, thread_id, authenticated=authenticated,
+                                      issue_handler=issue_handler)
                 if question:
                     if __package__:
                         from .agent import ask
                     else:
                         from agent import ask
-                    return await ask(session, tools, question, model, log, provider=provider)
+                    return await ask(session, tools, question, model, log, provider=provider,
+                                     issue_handler=issue_handler)
                 if not tool:
                     return {t.name: t.description for t in tools}, False
                 if tool not in available:

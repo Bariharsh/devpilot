@@ -156,3 +156,28 @@ class AgentTests(IsolatedAsyncioTestCase):
         self.assertTrue(failed)
         self.assertIn("old-model", answer)
         self.assertIn("--model", answer)
+
+    async def test_chat_issue_uses_approval_handler_once(self):
+        draft = {"owner": "example", "repo": "demo", "title": "Improve", "body": "Add docs"}
+        self.tools[1].input_schema["properties"] = {k: {"type": "string"} for k in draft}
+        request = reply("create_issue")
+        request.generations[0].message.tool_calls[0]["args"] = draft
+        self.generate.return_value = request
+        handler = AsyncMock(return_value=({"url": "https://example.org/issues/1"}, False))
+        answer, failed = await ask(self.session, self.tools, "File an issue", "test", lambda _: None,
+                                   provider="ollama", issue_handler=handler)
+        self.assertFalse(failed)
+        self.assertIn("https://example.org/issues/1", answer)
+        handler.assert_awaited_once_with(draft)
+        self.session.call_tool.assert_not_awaited()
+        self.generate.assert_awaited_once()
+
+    async def test_cancelled_issue_stops_agent(self):
+        self.generate.return_value = reply("create_issue")
+        handler = AsyncMock(return_value=("Issue cancelled.", True))
+        answer, failed = await ask(self.session, self.tools, "File an issue", "test", lambda _: None,
+                                   provider="ollama", issue_handler=handler)
+        self.assertTrue(failed)
+        self.assertIn("cancelled", answer)
+        handler.assert_awaited_once()
+        self.session.call_tool.assert_not_awaited()

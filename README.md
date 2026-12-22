@@ -199,7 +199,10 @@ store tool results in SQLite. Avoid sensitive data in traces and prompts.
 
 ### Review an issue draft
 
-The agent can suggest text. Only a direct CLI command can post it.
+In authenticated chat, ask to open an issue and supply a title and optional body.
+The terminal previews the exact draft. Type CREATE to approve or press Enter
+to cancel. A single issue runs separately from read tools and returns its URL
+directly. You can also use the direct command below.
 
 ```bash
 uv run cli.py --authenticated create_issue '{"owner":"Bariharsh","repo":"devpilot","title":"Improve getting started","body":"Add a sample trace."}'
