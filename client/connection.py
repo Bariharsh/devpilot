@@ -14,15 +14,19 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 @asynccontextmanager
-async def transport(http, env):
+async def transport(http, env, workspace=None):
     if http:
         headers = {"Authorization": "Bearer " + os.environ["DEVPILOT_MCP_TOKEN"]}
         async with httpx2.AsyncClient(headers=headers, trust_env=False, timeout=90) as client:
             async with streamable_http_client("http://127.0.0.1:8765/mcp", http_client=client) as streams:
                 yield streams
     else:
+        module = "servers.github_server.server"
+        if workspace:
+            module = "servers.codebase_server.server"
+            env = {"DEVPILOT_WORKSPACE": str(workspace)}
         server = StdioServerParameters(command=sys.executable, cwd=ROOT,
-            args=["-m", "servers.github_server.server"], env=env)
+            args=["-m", module], env=env)
         async with stdio_client(server) as streams:
             yield streams
 
@@ -35,6 +39,18 @@ async def progress(current, total, message):
 async def elicit(context, params):
     if not sys.stdin.isatty() or getattr(params, "mode", "form") != "form":
         return types.ElicitResult(action="decline")
+    schema = params.requested_schema
+    if "apply_change" in schema.get("properties", {}):
+        # Escape terminal control characters while retaining the diff line layout.
+        preview = "".join(c if c == "\n" or c.isprintable() else ascii(c) for c in params.message)
+        print(preview, file=sys.stderr)
+        try:
+            confirmed = input("Type APPLY to write this change, or Enter to cancel> ").strip()
+        except EOFError:
+            confirmed = ""
+        if confirmed.casefold() != "apply":
+            return types.ElicitResult(action="cancel")
+        return types.ElicitResult(action="accept", content={"apply_change": True})
     print(json.dumps(params.message), file=sys.stderr)
     value = input("Focus (blank cancels)> ").strip()
     if not value:
@@ -68,8 +84,8 @@ async def sample(context, params):
 
 
 @asynccontextmanager
-async def connect(*, http=False, env=None, sampling=False, elicitation=True):
-    async with transport(http, env or {"GITHUB_TOKEN": ""}) as streams:
+async def connect(*, http=False, env=None, sampling=False, elicitation=True, workspace=None):
+    async with transport(http, env or {"GITHUB_TOKEN": ""}, workspace) as streams:
         async with ClientSession(*streams,
                                  sampling_callback=sample if sampling else None,
                                  elicitation_callback=elicit if elicitation else None) as session:

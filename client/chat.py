@@ -26,12 +26,18 @@ async def memory(persistent):
 
 async def chat(session, tools, model, log, provider, thread_id, *, authenticated=False, issue_handler=None):
     key = f"{provider}:{thread_id or 'temporary'}"
+    local = session is not None and session.workspace is not None
+    if local:
+        from hashlib import sha256
+        workspace_id = sha256(str(session.workspace).encode()).hexdigest()
+        key = f"local:{workspace_id}:{key}"
     if authenticated:
         key = "authenticated:" + key
     label = f"saved thread {thread_id}" if thread_id else "temporary chat"
-    print(f"DevPilot · {provider} · {label} · /repo /overview /brief /refresh /clear /exit")
+    commands = "/tree /deps /find NAME /locate WORDS /onboard" if local else "/repo /overview /brief /refresh"
+    print(f"DevPilot · {provider} · {label} · {commands} /clear /exit")
     async with memory(bool(thread_id)) as saver:
-        db = saver.conn if thread_id and session is not None else None
+        db = saver.conn if thread_id and session is not None and not local else None
         if db:
             await db.execute("CREATE TABLE IF NOT EXISTS active_repos (thread TEXT PRIMARY KEY, repo TEXT)")
             rows = await db.execute_fetchall("SELECT repo FROM active_repos WHERE thread=?", (key,))

@@ -16,6 +16,10 @@ def prepare(arguments, schema):
                     return args, "Conflicting repository names. Use separate owner and repo fields."
                 args.update(owner=login, repo=project)
                 break
+    for field, spec in properties.items():
+        value = args.get(field)
+        if spec.get("type") == "boolean" and isinstance(value, str) and value.lower() in ("true", "false"):
+            args[field] = value.lower() == "true"
     page = args.get("page")
     if "page" in properties and isinstance(page, str) and re.fullmatch(r"[0-9]{1,9}", page):
         args["page"] = int(page)

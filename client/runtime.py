@@ -40,6 +40,7 @@ class Runtime:
         self.log = log
         self.stats = stats
         self.repo = None
+        self.workspace = None
         self.catalog = {"prompts": []}
         self.cache = OrderedDict()
         self.pending = {}
@@ -66,7 +67,7 @@ class Runtime:
 
     async def call_tool(self, name, arguments):
         # Only cache known reads. The runtime never crosses a connection or token boundary.
-        if name not in READS:
+        if self.workspace or name not in READS:
             return await self._call(name, arguments)
         key = (name, json.dumps(arguments, sort_keys=True))
         cached = self.cache.get(key)

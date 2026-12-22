@@ -39,13 +39,23 @@ def approve_issue(arguments):
     return None
 
 
-async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider="groq",
+async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider=None,
               interactive=False, thread_id=None, authenticated=False, http=False, stats=False,
-              catalog=False, read=None, prompt=None, overview=None, repo=None):
+              catalog=False, read=None, prompt=None, overview=None, repo=None, workspace=None):
     def log(message):
         if trace:
             print(message, file=sys.stderr)
 
+    if workspace is not None:
+        if http or authenticated or overview or repo or tool in {"create_issue", "repository_brief"}:
+            return "Local workspaces use read-only stdio. Remove GitHub and HTTP options.", True
+        workspace = Path(workspace).expanduser().resolve()
+        if not workspace.is_dir() or workspace in (Path("/"), Path.home()):
+            return "Select an existing project directory, not root or home.", True
+        if question or interactive:
+            destination = "Groq (cloud)" if provider == "groq" else "Ollama"
+            print(f"Local workspace: {workspace}. Matching source may be sent to {destination}.", file=sys.stderr)
+    provider = provider or ("ollama" if workspace else "groq")
     if http and authenticated:
         return "Use stdio for authenticated GitHub access.", True
     if http and not os.getenv("DEVPILOT_MCP_TOKEN"):
@@ -77,11 +87,12 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
     issue_handler = post_issue if authenticated and agent_mode else None
     log("→ initialize")
     sampling = tool == "repository_brief" and bool((arguments or {}).get("summarize"))
-    async with connect(http=http, env=env, sampling=sampling) as (session, info):
+    async with connect(http=http, env=env, sampling=sampling, workspace=workspace) as (session, info):
         log(f"← {info.server_info.name} (protocol {info.protocol_version})")
         log("→ notifications/initialized (sent by the SDK)")
         runtime = Runtime(session, log, stats or trace)
         runtime.repo = repo
+        runtime.workspace = workspace
         try:
             if read:
                 result = await session.read_resource(read)
@@ -136,6 +147,8 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--workspace", type=Path, metavar="DIR",
+                        help="Select the local codebase server. Defaults to Ollama for questions.")
     parser.add_argument("--authenticated", action="store_true",
                         help="Use GITHUB_TOKEN. In agent mode private results go to the selected model.")
     parser.add_argument("--trace", action="store_true", help="Show MCP steps on stderr")
@@ -153,8 +166,8 @@ if __name__ == "__main__":
     mode.add_argument("--brief", metavar="OWNER/REPO", help="Interactive repository brief")
     mode.add_argument("--chat", action="store_true", help="Interactive chat, temporary by default")
     parser.add_argument("--thread-id", help="Save or resume a named chat in local SQLite")
-    mode.add_argument("--ask", help="Ask about public GitHub data using Groq by default")
-    parser.add_argument("--provider", choices=["groq", "ollama"], default="groq",
+    mode.add_argument("--ask", help="Ask about GitHub or the selected local workspace")
+    parser.add_argument("--provider", choices=["groq", "ollama"],
                         help="Groq sends questions and tool results to the cloud. Ollama runs locally.")
     parser.add_argument("--model", help="Model ID or auto for lightweight Groq queries")
     parser.add_argument("tool", nargs="?")
@@ -177,7 +190,7 @@ if __name__ == "__main__":
     arguments = getattr(args, "arguments", {})
     if not isinstance(arguments, dict):
         parser.error("Arguments must be a JSON object.")
-    if args.sample and (not args.brief or args.provider != "groq"):
+    if args.sample and (not args.brief or args.provider == "ollama"):
         parser.error("--sample requires --brief and Groq.")
     if args.brief:
         if not valid_repo(args.brief):
@@ -191,7 +204,7 @@ if __name__ == "__main__":
             question=args.ask, model=args.model, provider=args.provider, interactive=args.chat,
             thread_id=args.thread_id, authenticated=args.authenticated, http=args.http,
             stats=args.stats, catalog=args.catalog, read=args.read, prompt=args.prompt,
-            overview=args.overview, repo=args.repo))
+            overview=args.overview, repo=args.repo, workspace=args.workspace))
     except (ExceptionGroup, OSError) as exc:
         while isinstance(exc, BaseExceptionGroup):
             exc = exc.exceptions[0]
