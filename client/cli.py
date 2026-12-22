@@ -10,7 +10,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
-async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider="groq"):
+async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider="groq",
+              interactive=False, thread_id=None):
     def log(message):
         if trace:
             print(message, file=sys.stderr)
@@ -18,7 +19,7 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
     server = StdioServerParameters(
         command=sys.executable, args=["-m", "servers.github_server.server"],
         cwd=Path(__file__).resolve().parents[1],
-        env={"GITHUB_TOKEN": "" if question else os.getenv("GITHUB_TOKEN", "")},
+        env={"GITHUB_TOKEN": "" if question or interactive else os.getenv("GITHUB_TOKEN", "")},
     )
     async with stdio_client(server) as (reader, writer):
         async with ClientSession(reader, writer) as session:
@@ -33,6 +34,12 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                 tools = (await session.list_tools()).tools
                 available = {t.name: t for t in tools}
                 log(f"← {', '.join(available)}")
+                if interactive:
+                    if __package__:
+                        from .chat import chat
+                    else:
+                        from chat import chat
+                    return await chat(session, tools, model, log, provider, thread_id)
                 if question:
                     if __package__:
                         from .agent import ask
@@ -59,13 +66,20 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--trace", action="store_true", help="Show MCP steps on stderr")
     parser.add_argument("--schema", action="store_true", help="Show a tool's input schema without running it")
-    parser.add_argument("--ask", help="Ask about public GitHub data using Groq by default")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--chat", action="store_true", help="Interactive chat, temporary by default")
+    parser.add_argument("--thread-id", help="Save or resume a named chat in local SQLite")
+    mode.add_argument("--ask", help="Ask about public GitHub data using Groq by default")
     parser.add_argument("--provider", choices=["groq", "ollama"], default="groq",
                         help="Groq sends questions and tool results to the cloud. Ollama runs locally.")
     parser.add_argument("--model", help="Override the selected provider's default model")
     parser.add_argument("tool", nargs="?")
     parser.add_argument("arguments", nargs="?", type=json.loads, default=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.chat and (args.tool or args.schema):
+        parser.error("--chat cannot be combined with a tool or --schema.")
+    if args.thread_id is not None and (not args.chat or not args.thread_id.strip()):
+        parser.error("--thread-id requires --chat and a nonempty name.")
     if args.ask is not None and (args.tool or args.schema or not args.ask.strip()):
         parser.error("Use --ask with a non-empty question and no positional tool or --schema.")
     if args.schema and (not args.tool or hasattr(args, "arguments")):
@@ -74,6 +88,8 @@ if __name__ == "__main__":
     if not isinstance(arguments, dict):
         parser.error("Arguments must be a JSON object.")
     output, failed = asyncio.run(run(args.tool, arguments, trace=args.trace, schema=args.schema,
-                                     question=args.ask, model=args.model, provider=args.provider))
-    print(output if args.ask else json.dumps(output, indent=2, ensure_ascii=False))
+                                     question=args.ask, model=args.model, provider=args.provider,
+                                     interactive=args.chat, thread_id=args.thread_id))
+    if not args.chat:
+        print(output if args.ask else json.dumps(output, indent=2, ensure_ascii=False))
     sys.exit(int(failed))
