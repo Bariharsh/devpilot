@@ -27,7 +27,7 @@ class GitHubToolTests(IsolatedAsyncioTestCase):
 
     async def test_cancel_issue(self):
         with patch("sys.stdin.isatty", return_value=True), patch("builtins.input", return_value="no"), \
-             patch.object(cli, "stdio_client") as start, patch("builtins.print"):
+             patch.object(cli, "connect") as start, patch("builtins.print"):
             _, failed = await cli.run("create_issue", dict(owner="a", repo="b", title="title"),
                                       authenticated=True)
             self.assertTrue(failed)

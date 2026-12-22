@@ -29,8 +29,14 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
     if authenticated:
         key = "authenticated:" + key
     label = f"saved thread {thread_id}" if thread_id else "temporary chat"
-    print(f"DevPilot · {provider} · {label} · /clear or /exit")
+    print(f"DevPilot · {provider} · {label} · /repo /overview /brief /refresh /clear /exit")
     async with memory(bool(thread_id)) as saver:
+        db = saver.conn if thread_id and session is not None else None
+        if db:
+            await db.execute("CREATE TABLE IF NOT EXISTS active_repos (thread TEXT PRIMARY KEY, repo TEXT)")
+            rows = await db.execute_fetchall("SELECT repo FROM active_repos WHERE thread=?", (key,))
+            if rows and not session.repo:
+                session.repo = rows[0][0]
         while True:
             try:
                 question = input("You> ").strip()
@@ -42,11 +48,24 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
                 continue
             if question == "/clear":
                 await saver.adelete_thread(key)
+                if session is not None:
+                    session.repo = None
+                    session.cache.clear()
+                if db:
+                    await db.execute("DELETE FROM active_repos WHERE thread=?", (key,))
+                    await db.commit()
                 print("Conversation cleared.")
                 continue
+            if session is not None:
+                session.reset_metrics()
             answer, failed = await ask(
                 session, tools, question, model, log, provider=provider,
                 checkpointer=saver, thread_id=key, issue_handler=issue_handler,
             )
+            if db and session.repo:
+                await db.execute("INSERT OR REPLACE INTO active_repos VALUES (?, ?)", (key, session.repo))
+                await db.commit()
+            if session is not None:
+                session.report()
             print("Error>" if failed else "DevPilot>", answer)
     return None, False

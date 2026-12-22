@@ -1,4 +1,4 @@
-"""A minimal MCP host for discovering and calling DevPilot tools."""
+"""An MCP host for discovering and calling DevPilot tools."""
 import argparse
 import asyncio
 import json
@@ -7,8 +7,13 @@ import sys
 from pathlib import Path
 
 from dotenv import dotenv_values
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+
+if __package__:
+    from .connection import collect, connect, discover
+    from .runtime import Runtime, valid_repo
+else:
+    from connection import collect, connect, discover
+    from runtime import Runtime, valid_repo
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,11 +40,18 @@ def approve_issue(arguments):
 
 
 async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider="groq",
-              interactive=False, thread_id=None, authenticated=False):
+              interactive=False, thread_id=None, authenticated=False, http=False, stats=False,
+              catalog=False, read=None, prompt=None, overview=None, repo=None):
     def log(message):
         if trace:
             print(message, file=sys.stderr)
 
+    if http and authenticated:
+        return "Use stdio for authenticated GitHub access.", True
+    if http and not os.getenv("DEVPILOT_MCP_TOKEN"):
+        return "Export DEVPILOT_MCP_TOKEN and start the local HTTP server.", True
+    if (overview and not valid_repo(overview)) or (repo and not valid_repo(repo)):
+        return "Expected OWNER/REPO.", True
     agent_mode = question is not None or interactive
     token = github_token() if authenticated else ""
     if authenticated and not token:
@@ -57,40 +69,53 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
 
     async def post_issue(draft):
         # Each approved draft gets its own short-lived server and one-use approval.
-        return await run("create_issue", draft, trace=trace, authenticated=True)
+        try:
+            return await run("create_issue", draft, trace=trace, authenticated=True)
+        finally:
+            runtime.cache.clear()
 
     issue_handler = post_issue if authenticated and agent_mode else None
-    server = StdioServerParameters(
-        command=sys.executable, args=["-m", "servers.github_server.server"],
-        cwd=ROOT,
-        env=env,
-    )
-    async with stdio_client(server) as (reader, writer):
-        async with ClientSession(reader, writer) as session:
-            log("→ initialize")
-            info = await session.initialize()
-            log(f"← {info.server_info.name} (protocol {info.protocol_version})")
-            log("→ notifications/initialized (sent by the SDK)")
-
-            # In trace mode, discover tools explicitly before calling one.
+    log("→ initialize")
+    sampling = tool == "repository_brief" and bool((arguments or {}).get("summarize"))
+    async with connect(http=http, env=env, sampling=sampling) as (session, info):
+        log(f"← {info.server_info.name} (protocol {info.protocol_version})")
+        log("→ notifications/initialized (sent by the SDK)")
+        runtime = Runtime(session, log, stats or trace)
+        runtime.repo = repo
+        try:
+            if read:
+                result = await session.read_resource(read)
+                return [c.text for c in result.contents], False
+            if prompt:
+                values = {k: str(v) for k, v in (arguments or {}).items()}
+                result = await session.get_prompt(prompt, values)
+                return [m.content.text for m in result.messages], False
+            if overview:
+                runtime.repo = overview
+                return await runtime.overview()
             if not tool or trace or schema:
                 log("→ tools/list")
-                tools = (await session.list_tools()).tools
+                tools = await collect(session.list_tools, "tools") if info.capabilities.tools else []
                 available = {t.name: t for t in tools}
                 log(f"← {', '.join(available)}")
+                if catalog or agent_mode:
+                    runtime.catalog = await discover(session, info)
+                    runtime.catalog["tools"] = list(available)
+                    if catalog:
+                        return runtime.catalog, False
                 if interactive:
                     if __package__:
                         from .chat import chat
                     else:
                         from chat import chat
-                    return await chat(session, tools, model, log, provider, thread_id, authenticated=authenticated,
-                                      issue_handler=issue_handler)
+                    return await chat(runtime, tools, model, log, provider, thread_id,
+                                      authenticated=authenticated, issue_handler=issue_handler)
                 if question:
                     if __package__:
                         from .agent import ask
                     else:
                         from agent import ask
-                    return await ask(session, tools, question, model, log, provider=provider,
+                    return await ask(runtime, tools, question, model, log, provider=provider,
                                      issue_handler=issue_handler)
                 if not tool:
                     return {t.name: t.description for t in tools}, False
@@ -99,13 +124,14 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                 if schema:
                     return available[tool].input_schema, False
 
-            log(f"→ tools/call {tool}")
-            result = await session.call_tool(tool, arguments or {})
-            log("← tool error" if result.is_error else "← tool succeeded")
+            result = await runtime.call_tool(tool, arguments or {})
             data = result.structured_content
             if data is None:
                 data = [block.text for block in result.content if block.type == "text"]
             return data, result.is_error
+        finally:
+            if not interactive:
+                runtime.report()
 
 
 if __name__ == "__main__":
@@ -115,15 +141,31 @@ if __name__ == "__main__":
     parser.add_argument("--trace", action="store_true", help="Show MCP steps on stderr")
     parser.add_argument("--schema", action="store_true", help="Show a tool's input schema without running it")
     mode = parser.add_mutually_exclusive_group()
+    parser.add_argument("--sample", action="store_true", help="With --brief, preview and approve Groq sampling")
+    parser.add_argument("--http", action="store_true", help="Use the local public-read HTTP server")
+    parser.add_argument("--stats", action="store_true", help="Show timing, usage and cache hits")
+    parser.add_argument("--repo", help="Set active OWNER/REPO for chat or a question")
+    mode.add_argument("--catalog", action="store_true", help="Discover capabilities, tools, prompts and resources")
+    mode.add_argument("--read", metavar="URI")
+    mode.add_argument("--prompt", metavar="NAME")
+    parser.add_argument("--arguments", type=json.loads, dest="prompt_args")
+    mode.add_argument("--overview", metavar="OWNER/REPO", help="Fetch four GitHub reads in parallel")
+    mode.add_argument("--brief", metavar="OWNER/REPO", help="Interactive repository brief")
     mode.add_argument("--chat", action="store_true", help="Interactive chat, temporary by default")
     parser.add_argument("--thread-id", help="Save or resume a named chat in local SQLite")
     mode.add_argument("--ask", help="Ask about public GitHub data using Groq by default")
     parser.add_argument("--provider", choices=["groq", "ollama"], default="groq",
                         help="Groq sends questions and tool results to the cloud. Ollama runs locally.")
-    parser.add_argument("--model", help="Override the selected provider's default model")
+    parser.add_argument("--model", help="Model ID or auto for lightweight Groq queries")
     parser.add_argument("tool", nargs="?")
     parser.add_argument("arguments", nargs="?", type=json.loads, default=argparse.SUPPRESS)
     args = parser.parse_args()
+    if (args.catalog or args.read or args.prompt or args.overview or args.brief) and (args.tool or args.schema):
+        parser.error("Choose a single command.")
+    if args.repo and not (args.chat or args.ask):
+        parser.error("--repo requires --chat or --ask.")
+    if args.prompt_args is not None and (not args.prompt or not isinstance(args.prompt_args, dict)):
+        parser.error("Use --arguments with --prompt and a JSON object.")
     if args.chat and (args.tool or args.schema):
         parser.error("--chat cannot be combined with a tool or --schema.")
     if args.thread_id is not None and (not args.chat or not args.thread_id.strip()):
@@ -135,10 +177,25 @@ if __name__ == "__main__":
     arguments = getattr(args, "arguments", {})
     if not isinstance(arguments, dict):
         parser.error("Arguments must be a JSON object.")
-    output, failed = asyncio.run(run(args.tool, arguments, trace=args.trace, schema=args.schema,
-                                     question=args.ask, model=args.model, provider=args.provider,
-                                     interactive=args.chat, thread_id=args.thread_id,
-                                     authenticated=args.authenticated))
+    if args.sample and (not args.brief or args.provider != "groq"):
+        parser.error("--sample requires --brief and Groq.")
+    if args.brief:
+        if not valid_repo(args.brief):
+            parser.error("Expected --brief OWNER/REPO.")
+        owner, repo = args.brief.split("/")
+        args.tool = "repository_brief"
+        arguments = {"owner": owner, "repo": repo, "interactive": sys.stdin.isatty(), "summarize": args.sample}
+    try:
+        output, failed = asyncio.run(run(
+            args.tool, args.prompt_args or arguments, trace=args.trace, schema=args.schema,
+            question=args.ask, model=args.model, provider=args.provider, interactive=args.chat,
+            thread_id=args.thread_id, authenticated=args.authenticated, http=args.http,
+            stats=args.stats, catalog=args.catalog, read=args.read, prompt=args.prompt,
+            overview=args.overview, repo=args.repo))
+    except (ExceptionGroup, OSError) as exc:
+        while isinstance(exc, BaseExceptionGroup):
+            exc = exc.exceptions[0]
+        parser.exit(1, f"MCP request failed: {exc}\n")
     if not args.chat or failed:
         print(output if args.ask or isinstance(output, str) else json.dumps(output, indent=2, ensure_ascii=False))
     sys.exit(int(failed))
