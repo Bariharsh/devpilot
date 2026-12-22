@@ -354,3 +354,82 @@ and writes. GitHub issue creation still requires exact terminal approval.
   provider-reported LangChain token usage to stderr. Elapsed time excludes
   startup and includes in-turn input. Token figures exclude the separate
   sampling callback. Missing provider usage is marked unavailable.
+
+## Phase 9 — Explore a local project
+
+Run the following from **devpilot/client**. The two dots select the DevPilot
+directory one level above the terminal. From devpilot itself, use
+`uv run python -m client.cli --workspace . --chat`.
+
+```bash
+uv run cli.py --workspace .. --catalog
+uv run cli.py --workspace .. --chat --trace
+```
+
+Try each command inside chat. These shortcuts work without a model or token.
+
+| Command | MCP tool | What to look for |
+| --- | --- | --- |
+| `/tree` | get_project_structure | Source paths up to four levels deep by default |
+| `/ls client` | list_directory | Files and folders one level below client |
+| `/deps` | get_dependencies | Declared packages in the root manifests |
+| `/find ask` | find_function | Python definition range and async flag |
+| `/search await ask(` | search_code | Call sites with paths, line numbers and snippets |
+| `/read client/cli.py` | read_file | Numbered UTF-8 text and the next line to request |
+| `/catalog` | Discovery | Tools, resources, templates and prompts |
+
+Use `/exit` to leave chat. Use a direct call for pagination, narrower search
+or resource inspection.
+
+```bash
+uv run cli.py --workspace .. read_file '{"path":"client/cli.py","start_line":81,"lines":40}'
+uv run cli.py --workspace .. search_code '{"path":"client","query":"create_agent","case_sensitive":true}'
+uv run cli.py --workspace .. find_function '{"function_name":"ask","path":"client"}'
+uv run cli.py --workspace .. --read codebase://tree
+uv run cli.py --workspace .. --read codebase://modules/client.agent
+uv run cli.py --workspace .. --prompt explain_project
+```
+
+### Follow a question through the code
+
+1. [cli.py](client/cli.py) resolves the directory relative to your terminal.
+   Without --workspace, commands still use the GitHub server.
+2. [connection.py](client/connection.py) starts `servers.codebase_server.server`
+   over stdio from DevPilot's own directory. The workspace is passed once
+   through the subprocess environment. Tool arguments cannot change it.
+3. [server.py](servers/codebase_server/server.py) registers six tools, a static
+   resource, a Python module resource template and an onboarding prompt.
+4. [agent.py](client/agent.py) handles shortcuts directly. For natural
+   language questions LangChain gives the model the local tools' schemas.
+   The model requests a tool and the client dispatches it over MCP.
+5. [workspace.py](servers/codebase_server/workspace.py) checks paths and
+   opens files relative to a directory descriptor. Python's AST parser reads
+   syntax without importing the project. This lets find_function distinguish
+   a definition from a comment or call. Search_code uses literal text
+   across supported file types. Local reads bypass the GitHub cache.
+
+Use `/onboard` in chat to run the prompt through the agent. For a single question:
+
+```bash
+uv run cli.py --workspace .. --ask "Where is ask defined? Cite the file and line."
+```
+
+### Privacy and limits
+
+- Local mode defaults to Ollama on localhost using llama3.2. Choosing
+  `--provider groq` explicitly sends questions and selected source results
+  to Groq. Named threads can store snippets in unencrypted SQLite and are
+  separated by workspace and provider. Use temporary chat for sensitive work.
+- Select a trusted project folder on Linux. There is no file editing, command
+  execution, GitHub authentication or HTTP mode in the local server.
+  Only supported source and documentation formats are readable.
+  Hidden names, common secret filenames, build outputs, virtual environments,
+  symlinks, multi-link files and special files are excluded. Filters do not
+  implement .gitignore or detect credentials embedded in otherwise allowed source.
+- Files must be UTF-8 and at most 256 KiB. Reads clip long lines and return
+  up to 200 lines. Listing pages have 100 entries. Search stops at 30 matches,
+  8 MiB of accepted text, 5000 directory entries or depth 16. Narrow the path
+  if results are truncated. Skipped files may include invalid Python.
+- Dependency inspection reads pyproject.toml, requirements.txt and package.json
+  in the selected directory. It does not install packages or resolve transitive
+  versions. The Python module resource returns the first excerpt only.

@@ -1,0 +1,104 @@
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import IsolatedAsyncioTestCase
+from unittest.mock import patch
+
+from client.cli import run
+from client.connection import connect, discover
+from servers.codebase_server.workspace import MAX_BYTES, Workspace
+
+
+class CodebaseTests(IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.root = Path(tmp) / "demo"
+        self.root.mkdir()
+        (self.root / "src").mkdir()
+        (self.root / "src/app.py").write_text(
+            "# def greet():\nclass Service:\n    async def greet(self):\n        return 'hello'\n")
+        (self.root / ".env").write_text("TOKEN=hidden")
+        (self.root / "secrets.json").write_text("hidden")
+        self.outside = Path(tmp) / "outside.py"
+        self.outside.write_text("hidden")
+        (self.root / "link.py").symlink_to(self.outside)
+        (self.root / "escape").symlink_to(tmp)
+        os.link(self.outside, self.root / "alias.py")
+        self.workspace = Workspace(self.root)
+
+    def test_boundary(self):
+        for path in ("/etc/hosts", "../outside.py", "src/../src/app.py", "escape/outside.py",
+                     "alias.py", "link.py", "secrets.json", ".env", "src//app.py"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                self.workspace.read(path)
+        self.assertEqual(self.workspace.walk()[0], ["src/", "src/app.py"])
+        with self.assertRaises(ValueError):
+            self.workspace.walk("escape")
+
+    def test_size_binary_and_special(self):
+        path = self.root / "bad.py"
+        for data in (b"a" * (MAX_BYTES + 1), b"x\0y", b"\xff"):
+            path.write_bytes(data)
+            with self.assertRaises(ValueError):
+                self.workspace.read("bad.py")
+        os.mkfifo(self.root / "pipe.py")
+        with self.assertRaises(ValueError):
+            self.workspace.read("pipe.py")
+
+    async def test_workspace_rejects_github_modes(self):
+        for kwargs in ({"http": True}, {"authenticated": True}, {"tool": "create_issue"}):
+            self.assertTrue((await run(workspace=self.root, **kwargs))[1])
+
+    async def test_local_stdio(self):
+        (self.root / "pyproject.toml").write_text('[project]\ndependencies=["mcp>=2"]')
+        (self.root / "requirements.txt").write_text("# comment\nhttpx\n")
+        (self.root / "package.json").write_text('{"dependencies":{"react":"19"}}')
+        (self.root / "broken.py").write_text("def broken(:")
+        async with connect(workspace=self.root) as (session, info):
+            async def call(name, /, **args):
+                result = await session.call_tool(name, args)
+                self.assertFalse(result.is_error, str(result))
+                return result.structured_content
+
+            catalog = await discover(session, info)
+            self.assertIn("codebase://tree", catalog["resources"])
+            tools = {t.name for t in (await session.list_tools()).tools}
+            self.assertEqual(len(tools), 6)
+            self.assertNotIn("create_issue", tools)
+            self.assertEqual((await call("list_directory", path="src/"))["paths"], ["src/app.py"])
+            self.assertIn("src/app.py", (await call("get_project_structure"))["paths"])
+            self.assertEqual((await call("read_file", path="src/app.py", lines=1))["next_line"], 2)
+            self.assertTrue((await session.call_tool("read_file", {"path": ".env"})).is_error)
+            self.assertEqual((await call("search_code", query="hidden"))["matches"], [])
+            self.assertEqual((await call("search_code", query="Hello"))["matches"][0]["line"], 4)
+            functions = await call("find_function", function_name="greet")
+            self.assertEqual(functions["skipped"], 1)
+            self.assertEqual([m["line"] for m in functions["matches"]], [3])
+            self.assertTrue(functions["matches"][0]["async"])
+            deps = (await call("get_dependencies"))["manifests"]
+            self.assertEqual(deps["pyproject.toml"]["dependencies"], ["mcp>=2"])
+            self.assertEqual(deps["package.json"]["dependencies"]["react"], "19")
+            self.assertEqual(deps["requirements.txt"], ["httpx"])
+            module = await session.read_resource("codebase://modules/src.app")
+            self.assertIn("async def greet", module.contents[0].text)
+            tree = await session.read_resource("codebase://tree")
+            self.assertIn("src/app.py", json.loads(tree.contents[0].text)["paths"])
+            (self.root / "src/app.py").write_text("changed")
+            self.assertIn("changed", (await call("read_file", path="src/app.py"))["text"])
+
+    async def test_local_agent_uses_real_server_and_mock_ollama(self):
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_ollama import ChatOllama
+
+        request = AIMessage(content="", tool_calls=[
+            {"name": "find_function", "args": {"name": "greet"}, "id": "lookup"}])
+        answer = AIMessage(content="src/app.py:3")
+        responses = [ChatResult(generations=[ChatGeneration(message=m)]) for m in (request, answer)]
+        with patch.object(ChatOllama, "_agenerate", side_effect=responses) as model:
+            result, failed = await run(workspace=self.root, question="Where is greet defined?")
+        self.assertFalse(failed)
+        self.assertEqual(result, "src/app.py:3")
+        self.assertIn("src/app.py", model.await_args.args[0][-1].content)
+        self.assertNotIn("create_issue", str(model.await_args.kwargs["tools"]))
