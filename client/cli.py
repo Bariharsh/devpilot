@@ -27,7 +27,7 @@ def approve_issue(arguments):
     print("Review the issue that will be posted on GitHub", file=sys.stderr)
     print(json.dumps(draft, indent=2), file=sys.stderr)
     try:
-        if sys.stdin.isatty() and input("Type CREATE to post this issue: ") == "CREATE":
+        if sys.stdin.isatty() and input("Type create to post or press Enter to cancel: ").strip().casefold() == "create":
             return json.dumps(draft)
     except EOFError:
         pass
@@ -50,7 +50,7 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
             return "Issue creation requires --authenticated.", True
         approval = approve_issue(arguments or {})
         if not approval:
-            return "Issue cancelled. Provide owner, repo, title and optional body, then confirm in a terminal.", True
+            return "Issue cancelled. Nothing was posted.", True
         env["DEVPILOT_APPROVED_ISSUE"] = approval
     if authenticated and agent_mode:
         print(f"Authenticated GitHub data may be sent to {provider}.", file=sys.stderr)

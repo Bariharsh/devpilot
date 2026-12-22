@@ -200,7 +200,7 @@ store tool results in SQLite. Avoid sensitive data in traces and prompts.
 ### Review an issue draft
 
 In authenticated chat, ask to open an issue and supply a title and optional body.
-The terminal previews the exact draft. Type CREATE to approve or press Enter
+The terminal previews the exact draft. Type `create` (any capitalization) to approve or press Enter
 to cancel. A single issue runs separately from read tools and returns its URL
 directly. You can also use the direct command below.
 
@@ -208,6 +208,6 @@ directly. You can also use the direct command below.
 uv run cli.py --authenticated create_issue '{"owner":"Bariharsh","repo":"devpilot","title":"Improve getting started","body":"Add a sample trace."}'
 ```
 
-Review the JSON. Type CREATE to publish or press Enter to cancel.
+Review the JSON. Type `create` (any capitalization) to publish or press Enter to cancel.
 The server consumes approval once and checks every field before sending a POST.
 If the connection drops, check GitHub before retrying to avoid duplicates.

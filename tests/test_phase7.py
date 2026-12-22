@@ -77,3 +77,11 @@ class GitHubToolTests(IsolatedAsyncioTestCase):
         with patch.object(httpx.AsyncClient, "get", return_value=response):
             with self.assertRaisesRegex(ValueError, "30 seconds"):
                 await server.github("/user/repos")
+
+    async def test_approval_requires_exact_word_ignoring_case_and_spaces(self):
+        draft = dict(owner="example", repo="demo", title="Improve")
+        with patch("sys.stdin.isatty", return_value=True), patch("builtins.print"):
+            for value in ("create", "CREATE", " Create ", "CrEaTe", "", "no", "create now"):
+                with self.subTest(value=value), patch("builtins.input", return_value=value):
+                    approved = cli.approve_issue(draft)
+                    self.assertEqual(bool(approved), value not in ("", "no", "create now"))
