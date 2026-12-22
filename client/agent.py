@@ -9,6 +9,7 @@ from dotenv import dotenv_values
 from langchain_groq import ChatGroq
 from langchain.agents import create_agent
 from langchain.agents.middleware import after_model, before_model
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
 from ollama import ResponseError
@@ -64,7 +65,25 @@ def groq_key():
     return (os.getenv("GROQ_API_KEY") or dotenv_values(path).get("GROQ_API_KEY") or "").strip()
 
 
-async def ask(session, tools, question, model, log, *, provider="groq"):
+def trim_history(history, log):
+    """Keep the last six completed exchanges, without old tool payloads."""
+    pairs = []
+    user = None
+    for msg in history:
+        if isinstance(msg, HumanMessage):
+            user = msg
+        elif (user is not None and isinstance(msg, AIMessage)
+              and not msg.tool_calls and not msg.invalid_tool_calls):
+            pairs.append((user.id, msg.id))
+            user = None
+    recent = pairs[-6:]
+    keep = {message_id for pair in recent for message_id in pair}
+    log(f"↳ Previous turns: {len(recent)}")
+    return [RemoveMessage(id=msg.id) for msg in history if msg.id not in keep]
+
+
+async def ask(session, tools, question, model, log, *, provider="groq",
+              checkpointer=None, thread_id=None):
     if provider == "groq":
         key = groq_key()
         if not key:
@@ -97,7 +116,13 @@ async def ask(session, tools, question, model, log, *, provider="groq"):
 
     @before_model
     async def trace_model(state, runtime):
+        messages = state["messages"]
         log(f"→ LangChain → {provider} {model}")
+        # Only prune at the start of a turn. Current tool responses must stay intact.
+        if checkpointer is not None and isinstance(messages[-1], HumanMessage):
+            remove = trim_history(messages[:-1], log)
+            if remove:
+                return {"messages": remove}
 
     @after_model
     async def check_calls(state, runtime):
@@ -110,9 +135,11 @@ async def ask(session, tools, question, model, log, *, provider="groq"):
         if count > MAX_CALLS:
             raise AgentError("Reached the four-call limit. Try a narrower question.")
 
-    agent = create_agent(llm, functions, system_prompt=SYSTEM, middleware=[trace_model, check_calls])
+    agent = create_agent(llm, functions, system_prompt=SYSTEM, middleware=[trace_model, check_calls],
+                         checkpointer=checkpointer)
+    config = {"configurable": {"thread_id": thread_id}} if checkpointer is not None else None
     try:
-        result = await agent.ainvoke({"messages": [{"role": "user", "content": question}]})
+        result = await agent.ainvoke({"messages": [{"role": "user", "content": question}]}, config=config)
     except AgentError as exc:
         return str(exc), True
     except groq.AuthenticationError:

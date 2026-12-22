@@ -129,3 +129,32 @@ string to an integer. A conflicting owner or a schema error returns feedback
 to the model before any network request to GitHub. One correction is allowed
 per question within the four-call budget. GitHub errors still stop execution.
 Direct calls always use the server's original validation.
+
+## Lab 4 — Follow-up questions and saved conversations
+
+From devpilot/client, start a temporary chat with `uv run cli.py --chat`.
+For a conversation you can reopen, give it a name.
+
+```bash
+uv run cli.py --chat --thread-id vetra --trace
+```
+
+1. Ask “How many files are in Bariharsh/vetra?”
+2. Ask “What is its default branch?” Watch the trace for the previous turn count.
+3. Type `/exit`, rerun the same command and ask “Which repository were we discussing?”
+4. Type `/clear` to delete the current thread's local checkpoints. Other threads remain.
+
+The CLI opens one MCP session for the chat. [chat.py](client/chat.py) chooses
+a LangGraph checkpointer. Temporary chat uses InMemorySaver. Named threads
+use AsyncSqliteSaver in `.devpilot/chat.sqlite`. Provider names are part of
+the thread key, so `--provider ollama` and Groq have separate conversations.
+Each call to [ask](client/agent.py) gets the same saver and thread key, but
+a fresh tool budget. LangGraph restores state and appends the new message.
+Before a new turn the model gets up to six previous completed question and
+answer pairs. Old raw tool responses are dropped from the active context.
+This is a turn limit, not a token limit. One-shot `--ask` stays independent.
+
+Named chats store unencrypted checkpoints including earlier tool results on
+disk, even after they leave the active context. The database directory is
+ignored by Git. Groq receives recent context when you use it. Clearing local
+history cannot retract requests already sent to a provider.
