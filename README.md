@@ -1,7 +1,7 @@
 # DevPilot
 
-Explore GitHub from a read-only MCP server and a Python command-line client.
-Direct tool calls work without an LLM or a token for public repositories.
+Explore GitHub with an MCP server and a Python command-line client.
+Most read tools work without an LLM or a token for public repositories.
 Natural language questions use LangChain and Groq by default, with local Ollama available.
 
 ## Try it
@@ -18,9 +18,9 @@ uv run python -m client.cli get_commit_history '{"owner":"octocat","repo":"Hello
 ```
 
 The client launches the server automatically. Each command creates a new session.
-For authenticated requests, set GITHUB_TOKEN in the environment with only the
+For authenticated requests, pass `--authenticated` and set `GITHUB_TOKEN` with only the
 read permissions you need. Keep tokens out of source files and tool arguments.
-The repository listing is public even when authenticated.
+Use `list_repositories` for public listings and `list_my_repositories` for authenticated listings.
 
 ## Follow a request
 
@@ -93,7 +93,7 @@ uv run cli.py --trace --ask "What is the default branch of octocat/Hello-World?"
 
 Follow the trace alongside [agent.py](client/agent.py).
 
-1. The MCP client discovers tools. `mcp_tool()` wraps each of five allowed tools as a
+1. The MCP client discovers tools. `mcp_tool()` wraps each allowed read tool as a
    LangChain `StructuredTool` using its original JSON input schema.
 2. LangChain's `create_agent()` runs the model and tool loop. `ChatGroq` or `ChatOllama`
    sends the question and tool definitions to the selected model. The
@@ -104,8 +104,8 @@ Follow the trace alongside [agent.py](client/agent.py).
 4. The model returns text. Check for a successful tools/call in the trace
    before relying on repository facts. Models can skip tools or make mistakes.
 
-Each question starts a fresh session. Agent mode omits GITHUB_TOKEN even if set.
-GitHub receives public API requests. Direct MCP tool commands work without
+Each --ask starts a fresh session. The token is omitted unless you pass --authenticated.
+By default GitHub receives anonymous API requests. Direct MCP tool commands work without
 either model provider or a Groq key.
 
 ## Lab 3 — Repair tool arguments and count files
@@ -158,3 +158,53 @@ Named chats store unencrypted checkpoints including earlier tool results on
 disk, even after they leave the active context. The database directory is
 ignored by Git. Groq receives recent context when you use it. Clearing local
 history cannot retract requests already sent to a provider.
+
+## Lab 5 — GitHub authentication, files and pull requests
+
+Run these from devpilot/client. Start with a public repository.
+
+```bash
+uv run cli.py list_directory '{"owner":"fastapi","repo":"fastapi","path":"fastapi"}'
+uv run cli.py read_file '{"owner":"fastapi","repo":"fastapi","path":"README.md"}'
+uv run cli.py list_pull_requests '{"owner":"fastapi","repo":"fastapi"}'
+uv run cli.py get_pull_request_diff '{"owner":"fastapi","repo":"fastapi","number":16996}'
+```
+
+Directory pages have 50 entries. GitHub's contents endpoint can stop at 1000.
+Files are returned in 6000-character chunks. Pass next_offset as offset to
+continue. PR previews contain five files per page and up to 2000 characters
+per patch. Check the flags for missing or shortened data before reviewing.
+
+### Add repository access
+
+1. [Create a fine-grained token](https://github.com/settings/personal-access-tokens/new).
+   Select the repositories you need and set an expiration. Start with read access
+   to Contents, Issues and Pull requests. Enable Issues write only for posting.
+2. Add `GITHUB_TOKEN=...` on a new line in devpilot/.env. Preserve GROQ_API_KEY.
+   The exported environment variable takes precedence. Keep secrets out of prompts.
+3. Test a direct command. These calls do not use an LLM.
+
+```bash
+uv run cli.py --authenticated list_my_repositories
+uv run cli.py --authenticated search_code '{"owner":"Bariharsh","repo":"devpilot","query":"create_agent"}'
+```
+
+The CLI passes the token only to the GitHub subprocess when explicitly enabled.
+The server adds a Bearer header. Without the flag even an exported token is
+ignored. Authenticated chat has separate history from anonymous chat.
+Using --authenticated with --ask or --chat allows the model to request data
+from any repository accessible to the token. Groq receives those results.
+Use direct commands or --provider ollama for local processing. Named threads
+store tool results in SQLite. Avoid sensitive data in traces and prompts.
+
+### Review an issue draft
+
+The agent can suggest text. Only a direct CLI command can post it.
+
+```bash
+uv run cli.py --authenticated create_issue '{"owner":"Bariharsh","repo":"devpilot","title":"Improve getting started","body":"Add a sample trace."}'
+```
+
+Review the JSON. Type CREATE to publish or press Enter to cancel.
+The server consumes approval once and checks every field before sending a POST.
+If the connection drops, check GitHub before retrying to avoid duplicates.

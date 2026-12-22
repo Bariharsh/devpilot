@@ -24,8 +24,10 @@ async def memory(persistent):
         yield saver
 
 
-async def chat(session, tools, model, log, provider, thread_id):
+async def chat(session, tools, model, log, provider, thread_id, *, authenticated=False):
     key = f"{provider}:{thread_id or 'temporary'}"
+    if authenticated:
+        key = "authenticated:" + key
     label = f"saved thread {thread_id}" if thread_id else "temporary chat"
     print(f"DevPilot · {provider} · {label} · /clear or /exit")
     async with memory(bool(thread_id)) as saver:

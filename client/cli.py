@@ -6,20 +6,59 @@ import os
 import sys
 from pathlib import Path
 
+from dotenv import dotenv_values
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def github_token():
+    return (os.getenv("GITHUB_TOKEN") or dotenv_values(ROOT / ".env").get("GITHUB_TOKEN") or "").strip()
+
+
+def approve_issue(arguments):
+    draft = {"body": "", **arguments}
+    if set(draft) != {"owner", "repo", "title", "body"} or not all(
+        isinstance(v, str) and (k == "body" or v.strip()) for k, v in draft.items()
+    ):
+        return None
+    print("Review the issue that will be posted on GitHub", file=sys.stderr)
+    print(json.dumps(draft, indent=2), file=sys.stderr)
+    try:
+        if sys.stdin.isatty() and input("Type CREATE to post this issue: ") == "CREATE":
+            return json.dumps(draft)
+    except EOFError:
+        pass
+    return None
+
+
 async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider="groq",
-              interactive=False, thread_id=None):
+              interactive=False, thread_id=None, authenticated=False):
     def log(message):
         if trace:
             print(message, file=sys.stderr)
 
+    agent_mode = question is not None or interactive
+    token = github_token() if authenticated else ""
+    if authenticated and not token:
+        return "Set GITHUB_TOKEN in devpilot/.env or the environment.", True
+    env = {"GITHUB_TOKEN": token}
+    if tool == "create_issue" and not schema and not agent_mode:
+        if not token:
+            return "Issue creation requires --authenticated.", True
+        approval = approve_issue(arguments or {})
+        if not approval:
+            return "Issue cancelled. Provide owner, repo, title and optional body, then confirm in a terminal.", True
+        env["DEVPILOT_APPROVED_ISSUE"] = approval
+    if authenticated and agent_mode:
+        print(f"Authenticated GitHub data may be sent to {provider}.", file=sys.stderr)
+
     server = StdioServerParameters(
         command=sys.executable, args=["-m", "servers.github_server.server"],
-        cwd=Path(__file__).resolve().parents[1],
-        env={"GITHUB_TOKEN": "" if question or interactive else os.getenv("GITHUB_TOKEN", "")},
+        cwd=ROOT,
+        env=env,
     )
     async with stdio_client(server) as (reader, writer):
         async with ClientSession(reader, writer) as session:
@@ -39,7 +78,7 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                         from .chat import chat
                     else:
                         from chat import chat
-                    return await chat(session, tools, model, log, provider, thread_id)
+                    return await chat(session, tools, model, log, provider, thread_id, authenticated=authenticated)
                 if question:
                     if __package__:
                         from .agent import ask
@@ -64,6 +103,8 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--authenticated", action="store_true",
+                        help="Use GITHUB_TOKEN. In agent mode private results go to the selected model.")
     parser.add_argument("--trace", action="store_true", help="Show MCP steps on stderr")
     parser.add_argument("--schema", action="store_true", help="Show a tool's input schema without running it")
     mode = parser.add_mutually_exclusive_group()
@@ -89,7 +130,8 @@ if __name__ == "__main__":
         parser.error("Arguments must be a JSON object.")
     output, failed = asyncio.run(run(args.tool, arguments, trace=args.trace, schema=args.schema,
                                      question=args.ask, model=args.model, provider=args.provider,
-                                     interactive=args.chat, thread_id=args.thread_id))
-    if not args.chat:
-        print(output if args.ask else json.dumps(output, indent=2, ensure_ascii=False))
+                                     interactive=args.chat, thread_id=args.thread_id,
+                                     authenticated=args.authenticated))
+    if not args.chat or failed:
+        print(output if args.ask or isinstance(output, str) else json.dumps(output, indent=2, ensure_ascii=False))
     sys.exit(int(failed))
