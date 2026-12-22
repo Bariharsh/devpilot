@@ -1,5 +1,8 @@
-"""Read-only GitHub tools. Keep stdout reserved for MCP messages."""
+"""GitHub tools with separately approved issue creation. Keep stdout reserved for MCP messages."""
+import base64
+import json
 import os
+from urllib.parse import quote
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -12,18 +15,31 @@ Repo = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.-]{1,100}$")]
 Page = Annotated[int, Field(ge=1)]
 
 
-async def github(path: str, **params):
+async def github(path: str, *, payload=None, **params):
     headers = {"Accept": "application/vnd.github+json"}
     if token := os.getenv("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     try:
         async with httpx.AsyncClient(base_url="https://api.github.com", headers=headers,
                                      timeout=15) as client:
-            response = await client.get(path, params=params)
+            if payload is None:
+                response = await client.get(path, params=params)
+            else:
+                response = await client.post(path, json=payload)
     except httpx.RequestError as exc:
+        if payload is not None:
+            raise ValueError("Issue status unknown. Check GitHub before retrying.") from exc
         raise ValueError("Could not reach GitHub. Check your connection.") from exc
     if not response.is_success:
+        if response.status_code in {403, 429}:
+            retry = response.headers.get("retry-after")
+            reset = response.headers.get("x-ratelimit-reset")
+            if retry:
+                raise ValueError(f"GitHub rate limit. Retry after {retry} seconds.")
+            if reset and response.headers.get("x-ratelimit-remaining") == "0":
+                raise ValueError(f"GitHub rate limit. Reset at Unix time {reset}.")
         errors = {
+            422: "GitHub rejected the request. Check fields and repository settings.",
             401: "GitHub rejected GITHUB_TOKEN.",
             403: "GitHub denied access. Check permissions and rate limits.",
             404: "Repository or account not found or inaccessible.",
@@ -91,6 +107,97 @@ async def count_repository_files(owner: Owner, repo: Repo) -> dict[str, Any]:
         raise ValueError("GitHub returned an incomplete tree. An exact count is unavailable.")
     return {"repository": f"{owner}/{repo}", "tree_sha": tree["sha"],
             "file_count": sum(entry["type"] == "blob" for entry in tree["tree"])}
+
+
+def require_token():
+    if not os.getenv("GITHUB_TOKEN"):
+        raise ValueError("Set GITHUB_TOKEN and use --authenticated.")
+
+
+@mcp.tool()
+async def list_my_repositories(page: Page = 1) -> dict[str, Any]:
+    """List repositories accessible to the signed-in user, including private ones."""
+    require_token()
+    rows = await github("/user/repos", sort="updated", per_page=10, page=page)
+    return {"page": page, "repositories": [dict(summary(r), private=r["private"]) for r in rows]}
+
+
+def contents_path(owner, repo, path):
+    if path and any(part in ("", ".", "..") for part in path.split("/")):
+        raise ValueError("Use a repository-relative path without dot segments.")
+    root = repository_path(owner, repo) + "/contents"
+    return root + "/" + quote(path, safe="/") if path else root
+
+
+@mcp.tool()
+async def list_directory(owner: Owner, repo: Repo, path: str = "", page: Page = 1) -> dict[str, Any]:
+    """Explore a directory on the default branch. Omit path for the root."""
+    rows = await github(contents_path(owner, repo, path))
+    if not isinstance(rows, list):
+        raise ValueError("Expected a directory. Use read_file for a file.")
+    start = (page - 1) * 50
+    return {"entries": [{"path": r["path"], "type": r["type"]} for r in rows[start:start+50]],
+            "has_more": len(rows) > start + 50, "possibly_incomplete": len(rows) >= 1000}
+
+
+@mcp.tool()
+async def read_file(owner: Owner, repo: Repo, path: str, offset: Annotated[int, Field(ge=0)] = 0) -> dict[str, Any]:
+    """Read up to 6000 characters of a UTF-8 file. Continue using next_offset."""
+    item = await github(contents_path(owner, repo, path))
+    if isinstance(item, list) or item.get("encoding") != "base64":
+        raise ValueError("Expected a file with inline content. Check path and file size.")
+    content = base64.b64decode(item["content"]).decode("utf-8")
+    if "\x00" in content:
+        raise ValueError("Binary file unsupported.")
+    end = offset + 6000
+    return {"path": path, "sha": item["sha"], "text": content[offset:end],
+            "next_offset": end if end < len(content) else None}
+
+
+@mcp.tool()
+async def search_code(owner: Owner, repo: Repo, query: str, page: Page = 1) -> dict[str, Any]:
+    """Find paths containing search terms within one repository. Requires authentication."""
+    require_token()
+    if not query.strip() or ":" in query:
+        raise ValueError("Supply search terms without search qualifiers.")
+    repository_path(owner, repo)
+    result = await github("/search/code", q=f"repo:{owner}/{repo} {query}", page=page, per_page=10)
+    return {"incomplete": result["incomplete_results"], "matches": [
+        {"path": r["path"], "url": r["html_url"]} for r in result["items"]
+        if r["repository"]["full_name"].lower() == f"{owner}/{repo}".lower()]}
+
+
+@mcp.tool()
+async def list_pull_requests(owner: Owner, repo: Repo, state: Literal["open", "closed", "all"] = "open",
+                             page: Page = 1) -> dict[str, Any]:
+    """List pull requests with numbers and titles, ten per page."""
+    rows = await github(repository_path(owner, repo) + "/pulls", state=state, page=page, per_page=10)
+    return {"pull_requests": [{k: row[k] for k in ("number", "title", "state", "html_url")} for row in rows]}
+
+
+@mcp.tool()
+async def get_pull_request_diff(owner: Owner, repo: Repo, number: Annotated[int, Field(ge=1)],
+                                page: Page = 1) -> dict[str, Any]:
+    """Review changed files and patch previews for a pull request, five files per page."""
+    rows = await github(f"{repository_path(owner, repo)}/pulls/{number}/files", page=page, per_page=5)
+    files = []
+    for row in rows:
+        patch = row.get("patch") or ""
+        files.append({"path": row["filename"], "status": row["status"], "additions": row["additions"],
+                      "deletions": row["deletions"], "patch": patch[:2000],
+                      "truncated_or_missing": not patch or len(patch) > 2000})
+    return {"files": files, "page": page, "may_have_more": len(rows) == 5}
+
+
+@mcp.tool()
+async def create_issue(owner: Owner, repo: Repo, title: str, body: str = "") -> dict[str, Any]:
+    """Create one issue only after the DevPilot CLI approves this exact draft."""
+    require_token()
+    draft = dict(owner=owner, repo=repo, title=title, body=body)
+    if not title.strip() or json.loads(os.environ.pop("DEVPILOT_APPROVED_ISSUE", "null")) != draft:
+        raise ValueError("Issue creation requires one-time approval through the CLI.")
+    result = await github(repository_path(owner, repo) + "/issues", payload={"title": title, "body": body})
+    return {"number": result["number"], "url": result["html_url"]}
 
 
 if __name__ == "__main__":
