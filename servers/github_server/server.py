@@ -1,4 +1,5 @@
 """GitHub tools with separately approved issue creation. Keep stdout reserved for MCP messages."""
+import asyncio
 import base64
 import json
 import os
@@ -20,6 +21,19 @@ Repo = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.-]{1,100}$")]
 Page = Annotated[int, Field(ge=1)]
 
 
+async def get_with_retry(client, path, params):
+    """Retry a transient GET once. Never replay a write or a throttled request."""
+    try:
+        response = await client.get(path, params=params)
+    except (httpx.ConnectError, httpx.TimeoutException):
+        pass
+    else:
+        if response.status_code not in {502, 503, 504} or "retry-after" in response.headers:
+            return response
+    await asyncio.sleep(0.5)
+    return await client.get(path, params=params)
+
+
 async def github(path: str, *, payload=None, **params):
     headers = {"Accept": "application/vnd.github+json"}
     if token := os.getenv("GITHUB_TOKEN"):
@@ -28,7 +42,7 @@ async def github(path: str, *, payload=None, **params):
         async with httpx.AsyncClient(base_url="https://api.github.com", headers=headers,
                                      timeout=15) as client:
             if payload is None:
-                response = await client.get(path, params=params)
+                response = await get_with_retry(client, path, params)
             else:
                 response = await client.post(path, json=payload)
     except httpx.RequestError as exc:
@@ -36,7 +50,7 @@ async def github(path: str, *, payload=None, **params):
             raise ValueError("Issue status unknown. Check GitHub before retrying.") from exc
         raise ValueError("Could not reach GitHub. Check your connection.") from exc
     if not response.is_success:
-        if response.status_code in {403, 429}:
+        if response.status_code in {403, 429, 503}:
             retry = response.headers.get("retry-after")
             reset = response.headers.get("x-ratelimit-reset")
             if retry:

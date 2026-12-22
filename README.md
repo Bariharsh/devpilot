@@ -26,7 +26,7 @@ Use `list_repositories` for public listings and `list_my_repositories` for authe
 
 1. Open [client/cli.py](client/cli.py). The client starts the server in a child
    process. Standard input and output carry MCP messages. Logs go to stderr.
-2. Find `session.initialize()`. The two sides agree on a protocol version
+2. Find `session.initialize()` in [connection.py](client/connection.py). The two sides agree on a protocol version
    and exchange capabilities before the first tool request.
 3. Run the client without arguments. It calls `list_tools()` and prints the
    names and descriptions advertised by the server. To inspect the schema for one tool,
@@ -127,7 +127,7 @@ When both fields contain `fastapi/fastapi`, it splits the full name into
 `owner="fastapi"` and `repo="fastapi"`. It also converts a numeric page
 string to an integer. A conflicting owner or a schema error returns feedback
 to the model before any network request to GitHub. One correction is allowed
-per question within the four-call budget. GitHub errors still stop execution.
+per question within the four-call budget. Transient GET failures can be retried once.
 Direct calls always use the server's original validation.
 
 ## Lab 4 — Follow-up questions and saved conversations
@@ -139,7 +139,7 @@ For a conversation you can reopen, give it a name.
 uv run cli.py --chat --thread-id vetra --trace
 ```
 
-1. Ask “How many files are in Bariharsh/vetra?”
+1. Ask “Describe Bariharsh/vetra in one sentence.”
 2. Ask “What is its default branch?” Watch the trace for the previous turn count.
 3. Type `/exit`, rerun the same command and ask “Which repository were we discussing?”
 4. Type `/clear` to delete the current thread's local checkpoints. Other threads remain.
@@ -274,3 +274,83 @@ From the devpilot root, inspect the stdio server independently with Node and npx
 ```bash
 env -u GITHUB_TOKEN -u GROQ_API_KEY npx --yes @modelcontextprotocol/inspector --cli .venv/bin/python -m servers.github_server.server --method resources/list
 ```
+
+## Phase 8.5 — Use the integrated CLI
+
+Run these from devpilot/client. Start with a public repository.
+
+```bash
+uv run cli.py --chat --repo Bariharsh/vetra --thread-id learning --trace
+```
+
+Enter each line separately. Repeat the overview within 60 seconds.
+
+```text
+/repo
+/overview
+/overview
+How many files does it contain?
+/metadata
+/brief
+/refresh
+/exit
+```
+
+The first overview fetches repository details, the first root directory page,
+recent commits and open issues concurrently. The output shows up to five
+commit titles and five issue titles. Individual errors are shown alongside
+successful results. The second overview reuses successful reads. These shortcuts
+do not invoke an LLM. The repository selection carries over to the agent,
+but the raw shortcut responses do not enter the model's conversation history.
+
+| Command | What happens |
+| --- | --- |
+| `/repo owner/name` or `Switch to owner/name` | Select a repository. Use `/repo` to check it. |
+| `/catalog` | Show tools, resources, templates and prompts discovered at startup. |
+| `/metadata` | Read the active repository's MCP resource. |
+| `/onboard` | Render the discovered onboard prompt and ask the agent to run it. |
+| `/review 123` | Use the PR review prompt and available tools. Review coverage depends on the four-call budget. |
+| `/brief` | Show progress and ask for a focus in a terminal. Blank input cancels. |
+| `/refresh` | Discard cached reads. |
+| `/clear` | Reset the thread, active repository and cache. |
+
+A single owner/repo mention can update the selection. Check it with `/repo`
+when a file path looks like a repository. Named threads store the selection in
+SQLite separately from trimmed message history. Explicit `--repo` overrides it.
+
+### One-shot commands
+
+```bash
+uv run cli.py --catalog
+uv run cli.py --read devpilot://guide
+uv run cli.py --prompt onboard --arguments '{"owner":"Bariharsh","repo":"vetra"}'
+uv run cli.py --overview Bariharsh/vetra --stats
+uv run cli.py --brief Bariharsh/vetra
+uv run cli.py --brief Bariharsh/vetra --sample
+uv run cli.py --model auto --stats --ask "List open issues in fastapi/fastapi"
+```
+
+The optional sampling demo asks before sending text to Groq. For the loopback
+HTTP server in Lab 6, add `--http` to a CLI command. Use stdio for private data
+and writes. GitHub issue creation still requires exact terminal approval.
+
+### Where the optimizations live
+
+- [connection.py](client/connection.py) opens the transport, initializes the
+  session, registers callbacks and follows discovery cursors. Discovery does
+  not grant write access. The model only sees allowed tools.
+- [runtime.py](client/runtime.py) shares pending identical reads and keeps up
+  to 64 successful tool results for 60 seconds per connection. Keys include
+  the tool and all supplied arguments. HEAD can change within that minute.
+  Use /refresh for fresh results. Interactive briefs, errors and writes bypass
+  the cache. The CLI clears it after an issue attempt.
+- [agent.py](client/agent.py) selects direct commands before model inference.
+  Groq's optional --model auto chooses GPT-OSS 20B for short list, show and
+  default-branch questions and 120B otherwise. Default behavior stays 120B.
+- [server.py](servers/github_server/server.py) retries a GitHub GET once on
+  connection errors, timeouts or 502/503/504 without Retry-After. It never
+  automatically replays a POST, permission failure or rate-limited request.
+- --stats and --trace print per-turn wall time, MCP tool calls, cache hits and
+  provider-reported LangChain token usage to stderr. Elapsed time excludes
+  startup and includes in-turn input. Token figures exclude the separate
+  sampling callback. Missing provider usage is marked unavailable.

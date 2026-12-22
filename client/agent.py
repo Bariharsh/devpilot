@@ -12,18 +12,17 @@ from langchain.agents.middleware import after_model, before_model
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
+from mcp.shared.exceptions import MCPError
 from ollama import ResponseError
 
 if __package__:
     from .arguments import prepare
+    from .runtime import READS, Runtime, route, workflow
 else:
     from arguments import prepare
+    from runtime import READS, Runtime, route, workflow
 
-READ_ONLY = {
-    "count_repository_files", "get_repository_details", "list_repositories", "list_issues",
-    "get_commit_history", "list_my_repositories", "list_directory", "read_file",
-    "search_code", "list_pull_requests", "get_pull_request_diff",
-}
+READ_ONLY = READS | {"repository_brief"}
 MAX_CALLS = 4
 SYSTEM = (
     "You are DevPilot. Use the GitHub tools for repository facts. Ask for missing "
@@ -56,14 +55,18 @@ def mcp_tool(session, tool, log, correction, issue_handler=None):
             if failed:
                 raise AgentError(str(data))
             return f"Issue created: {data['url']}"
-        log(f"→ tools/call {tool.name} {json.dumps(arguments)}")
+        if tool.name == "repository_brief":
+            arguments["summarize"] = False
+        if not isinstance(session, Runtime):
+            log(f"→ tools/call {tool.name}")
         result = await session.call_tool(tool.name, arguments)
         data = result.structured_content
         if data is None:
             data = [part.text for part in result.content if part.type == "text"]
         if result.is_error:
             raise AgentError(f"{tool.name} failed: {json.dumps(data)}")
-        log(f"← {tool.name} succeeded")
+        if not isinstance(session, Runtime):
+            log(f"← {tool.name} succeeded")
         return json.dumps(data)
 
     return StructuredTool.from_function(
@@ -96,14 +99,31 @@ def trim_history(history, log):
 
 async def ask(session, tools, question, model, log, *, provider="groq",
               checkpointer=None, thread_id=None, issue_handler=None):
+    client = session if isinstance(session, Runtime) else None
+    context = ""
+    if client:
+        try:
+            direct = await route(client, question)
+            if direct is not None:
+                return direct
+            if question.startswith(("/onboard", "/review")) and not client.repo:
+                return "Choose a repository with /repo OWNER/REPO first.", True
+            question = await workflow(client, question)
+        except MCPError as exc:
+            return f"MCP request failed: {exc.message}", True
+        if client.repo:
+            context = f" Active repository: {client.repo}. Use it for follow-ups unless explicitly overridden."
     if provider == "groq":
+        if model == "auto":
+            simple = question.lower().startswith(("list ", "show ", "what is the default branch"))
+            model = "openai/gpt-oss-20b" if simple and len(question) < 100 else "openai/gpt-oss-120b"
         key = groq_key()
         if not key:
             return "Set GROQ_API_KEY in devpilot/.env or use --provider ollama.", True
         model = model or "openai/gpt-oss-120b"
         llm = ChatGroq(model=model, api_key=key, temperature=0, timeout=60, max_retries=1)
     elif provider == "ollama":
-        model = model or "llama3.2"
+        model = "llama3.2" if model in (None, "auto") else model
         llm = ChatOllama(
             model=model, base_url="http://127.0.0.1:11434", temperature=0, reasoning=False,
             client_kwargs={"timeout": httpx.Timeout(300, connect=5), "trust_env": False},
@@ -152,6 +172,8 @@ async def ask(session, tools, question, model, log, *, provider="groq",
         # Check the entire batch before LangChain dispatches any parallel calls.
         nonlocal count
         message = state["messages"][-1]
+        if client:
+            client.record_model(message.usage_metadata)
         if message.invalid_tool_calls or any(c["name"] not in allowed for c in message.tool_calls):
             raise AgentError("The model requested an unavailable tool or invalid arguments.")
         if len(message.tool_calls) > 1 and any(c["name"] == "create_issue" for c in message.tool_calls):
@@ -160,12 +182,12 @@ async def ask(session, tools, question, model, log, *, provider="groq",
         if count > MAX_CALLS:
             raise AgentError("Reached the four-call limit. Try a narrower question.")
 
-    agent = create_agent(llm, functions, system_prompt=SYSTEM + policy, middleware=[trace_model, check_calls],
+    agent = create_agent(llm, functions, system_prompt=SYSTEM + policy + context, middleware=[trace_model, check_calls],
                          checkpointer=checkpointer)
     config = {"configurable": {"thread_id": thread_id}} if checkpointer is not None else None
     try:
         result = await agent.ainvoke({"messages": [{"role": "user", "content": question}]}, config=config)
-    except AgentError as exc:
+    except (AgentError, MCPError) as exc:
         return str(exc), True
     except groq.AuthenticationError:
         return "Groq rejected GROQ_API_KEY. Check your key in devpilot/.env or the environment.", True
