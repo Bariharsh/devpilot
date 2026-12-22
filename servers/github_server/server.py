@@ -9,6 +9,11 @@ import httpx
 from mcp.server import MCPServer
 from pydantic import Field
 
+if __package__:
+    from .advanced import register
+else:
+    from advanced import register
+
 mcp = MCPServer("DevPilot GitHub")
 Owner = Annotated[str, Field(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9-]{0,38}$")]
 Repo = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.-]{1,100}$")]
@@ -199,6 +204,9 @@ async def create_issue(owner: Owner, repo: Repo, title: str, body: str = "") -> 
     result = await github(repository_path(owner, repo) + "/issues", payload={"title": title, "body": body})
     return {"number": result["number"], "url": result["html_url"]}
 
+
+
+register(mcp, get_repository_details, get_commit_history)
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")

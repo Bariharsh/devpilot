@@ -211,3 +211,66 @@ uv run cli.py --authenticated create_issue '{"owner":"Bariharsh","repo":"devpilo
 Review the JSON. Type `create` (any capitalization) to publish or press Enter to cancel.
 The server consumes approval once and checks every field before sending a POST.
 If the connection drops, check GitHub before retrying to avoid duplicates.
+
+## Lab 6 — Advanced MCP
+
+Run these commands in devpilot/client. The lab shares the GitHub server with
+the regular CLI. It uses anonymous GitHub reads and defaults to stdio.
+
+```bash
+uv run lab.py
+uv run lab.py --read devpilot://guide
+uv run lab.py --read devpilot://repos/Bariharsh/vetra
+uv run lab.py --prompt review_pr --arguments '{"owner":"fastapi","repo":"fastapi","number":16996}'
+uv run lab.py --prompt onboard --arguments '{"owner":"Bariharsh","repo":"vetra"}'
+uv run lab.py --brief Bariharsh/vetra
+uv run lab.py --brief Bariharsh/vetra --elicit --sample
+```
+
+- **Discovery** shows the negotiated protocol version, server capabilities,
+  resources, templates and prompts. The client only advertises the optional
+  callbacks selected for that invocation.
+- **Resources** return data for a URI. The guide is static. The template
+  validates the owner and repository and fetches GitHub metadata.
+- **Prompts** render reusable messages. Rendering a PR review does not run it
+  or consume model credits.
+- **Progress** travels as notifications during the brief. Progress goes to
+  stderr and JSON goes to stdout.
+- **Elicitation** asks the client for a focus. A blank answer cancels.
+- **Sampling** lets the server request model output from the client. The client
+  displays the focus and titles and asks for yes before sending them to Groq.
+  A declined sample keeps the underlying data. The installed SDK marks sampling
+  deprecated. This compatibility example is separate from normal agent chat.
+
+Follow [lab.py](client/lab.py) and [advanced.py](servers/github_server/advanced.py)
+side by side. The client initiates a tool call and can handle requests from
+the server before the tool finishes.
+
+### Streamable HTTP on localhost
+
+From the devpilot root, use one Bash terminal so both processes inherit the
+same temporary token. Stop the background server when finished.
+
+```bash
+export DEVPILOT_MCP_TOKEN="$(openssl rand -hex 32)"
+uv run python -m servers.github_server.http_server &
+server_pid=$!
+# Wait for the startup message.
+uv run python -m client.lab --http
+uv run python -m client.lab --http --read devpilot://guide
+kill "$server_pid"
+unset DEVPILOT_MCP_TOKEN
+```
+
+The endpoint is http://127.0.0.1:8765/mcp. The local bearer token is independent
+of GitHub and Groq. This lab uses a shared secret without OAuth discovery or
+TLS. Keep it on loopback. The HTTP entry point strips GitHub credentials and
+issue approval. Use the regular CLI for private repositories and writes.
+
+### MCP Inspector
+
+From the devpilot root, inspect the stdio server independently with Node and npx.
+
+```bash
+env -u GITHUB_TOKEN -u GROQ_API_KEY npx --yes @modelcontextprotocol/inspector --cli .venv/bin/python -m servers.github_server.server --method resources/list
+```
