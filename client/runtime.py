@@ -41,6 +41,7 @@ class Runtime:
         self.stats = stats
         self.repo = None
         self.workspace = None
+        self.auto_rag = None
         self.catalog = {"prompts": []}
         self.cache = OrderedDict()
         self.pending = {}
@@ -99,6 +100,9 @@ class Runtime:
             path = " " + json.dumps(args.get("path", ""))
         self.log(f"→ tools/call {name}{path}")
         result = await self.session.call_tool(name, args, progress_callback=progress)
+        if (self.auto_rag and name == "edit_file" and not result.is_error
+                and result.structured_content.get("status") in {"created", "updated"}):
+            self.auto_rag.start(changed=True)
         self.log(f"← {name} {'failed' if result.is_error else 'succeeded'} ({monotonic()-start:.3f}s)")
         return result
 

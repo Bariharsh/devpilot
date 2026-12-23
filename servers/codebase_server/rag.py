@@ -127,8 +127,10 @@ def sources(workspace):
 async def index(workspace, progress):
     key = digest(str(workspace.root))
     with database() as db:
-        db.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (key,))
-        files, skipped = sources(workspace)
+        locked = db.execute("SELECT pg_try_advisory_xact_lock(hashtext(%s))", (key,)).fetchone()[0]
+        if not locked:
+            raise ToolError("This workspace is already being indexed in another session.")
+        files, skipped = await asyncio.to_thread(sources, workspace)
         old = dict(db.execute("SELECT DISTINCT path,fingerprint FROM code_chunks WHERE workspace=%s", (key,)))
         changed = [p for p in files if files[p][0] != old.get(p)]
         deleted = old.keys() - files.keys()

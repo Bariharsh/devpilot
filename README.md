@@ -479,6 +479,25 @@ Review the diff before approving. No automatic deletion or shell command is
 available. Local mode defaults to Ollama. Explicit Groq use sends matching
 source excerpts to the cloud. File name filters cannot detect embedded secrets.
 
+## Automatic workspace retrieval
+
+Start PostgreSQL with `uv run scripts/postgres.py` from DevPilot. From the client
+directory use `uv run cli.py --chat --workspace /path/to/project --trace`.
+Ask normal questions without typing `/index` or `/rag`.
+
+- Chat starts indexing in the background, checks again every 30 seconds and
+  refreshes after approved edits. Ordinary questions also trigger a freshness
+  check. During a long build, chat uses existing MCP file tools.
+- If PostgreSQL or embeddings are unavailable, ordinary chat uses local tools
+  and retries on later checks. Exiting chat cancels unfinished background work.
+- Normal questions can supply up to three retrieved excerpts to the selected
+  model. Retrieved ranges show where context came from. Use `/rag` for the
+  stricter quotation checks. Explicit `/semantic` and `/rag` wait for indexing.
+- One-shot `--ask` questions wait for their refresh. Use `--no-auto-rag` to
+  disable background and automatic retrieval while keeping manual commands.
+- Index data persists locally. Groq can receive automatically selected excerpts.
+  Select only workspaces you trust and use Ollama for local inference.
+
 ## Phase 10 · Local code search and retrieval-augmented generation
 
 With Ollama running, open a terminal in DevPilot. The PostgreSQL helper uses
@@ -543,7 +562,7 @@ These checks measure retrieval on a small example, independent of answer quality
 
 ### HNSW and repeated queries
 
-Run `/index` once to upgrade an existing database. PostgreSQL builds a cosine
+The first automatic or manual refresh upgrades the database. PostgreSQL builds a cosine
 HNSW index (m 16, ef_construction 128) and a GIN index for keyword matching.
 Search requests up to 64 candidates from each method with ef_search 160.
 PostgreSQL can choose an exact scan for small projects. If workspace filtering
@@ -553,7 +572,7 @@ Approximate search may miss relevant results even when the list is full.
 Within one MCP server process, two 128-entry LRU caches reuse query embeddings
 and ranked metadata. A committed index change invalidates the affected workspace's
 rankings. Each search rechecks source fingerprints, including on cache hits.
-Run `/index` after editing to make new content searchable. Restarting chat clears
+Use `/index` to request an immediate refresh. Restarting chat clears
 memory caches. Separate CLI invocations start fresh processes.
 
 The retrieval evaluator reports first and repeated query times excluding answer
@@ -570,15 +589,14 @@ uv run python scripts/install_models.py
 uv run scripts/postgres.py
 ```
 
-In a second terminal, start a new session and run the index command once per project.
+In a second terminal, start chat and ask a question.
 
 ```bash
 uv run python -m client.cli --workspace . --chat --trace
 ```
 
 ```text
-/index
-/semantic Where is the DB connection opened?
+Where is the DB connection opened?
 /rag How does the client load conversation memory?
 ```
 

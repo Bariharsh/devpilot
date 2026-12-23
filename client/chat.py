@@ -1,4 +1,5 @@
 """Hold one MCP session open across prompts and select a LangGraph checkpointer."""
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -45,7 +46,7 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
                 session.repo = rows[0][0]
         while True:
             try:
-                question = input("You> ").strip()
+                question = (await asyncio.to_thread(input, "You> ")).strip() if local else input("You> ").strip()
             except EOFError:
                 break
             if question in {"/exit", "/quit"}:
