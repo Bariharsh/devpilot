@@ -9,10 +9,12 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 if __package__:
+    from . import supervisor, workflows
     from .auto_rag import automatic
     from .connection import collect, connect, discover
     from .runtime import Runtime, valid_repo
 else:
+    import supervisor, workflows
     from auto_rag import automatic
     from connection import collect, connect, discover
     from runtime import Runtime, valid_repo
@@ -43,13 +45,15 @@ def approve_issue(arguments):
 
 async def run(tool=None, arguments=None, *, trace=False, schema=False, question=None, model=None, provider=None,
               interactive=False, thread_id=None, authenticated=False, http=False, stats=False,
-              catalog=False, read=None, prompt=None, overview=None, repo=None, workspace=None, auto_rag=True):
+              catalog=False, read=None, prompt=None, overview=None, repo=None, workspace=None, auto_rag=True, mcp_config=None):
     def log(message):
         if trace:
             print(message, file=sys.stderr)
 
+    flow = workspace is not None and question and workflows.handles(question)
+    team = workspace is not None and question and supervisor.requested(question)
     if workspace is not None:
-        if http or (authenticated and not interactive) or overview or repo or tool in {"create_issue", "repository_brief"}:
+        if http or (authenticated and not interactive and not team and not flow) or overview or repo or tool in {"create_issue", "repository_brief"}:
             return "Use --workspace --chat for authenticated GitHub switching. Remove HTTP and standalone GitHub options.", True
         workspace = Path(workspace).expanduser().resolve()
         if not workspace.is_dir() or workspace in (Path("/"), Path.home()):
@@ -133,7 +137,19 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                             from chat import chat
                         return await chat(runtime, tools, model, log, provider, thread_id,
                                           authenticated=authenticated, issue_handler=issue_handler,
-                                          github_env=env if workspace else None)
+                                          github_env=env if workspace else None, mcp_config=mcp_config)
+                    if flow:
+                        return await workflows.Workflow(runtime, tools, provider, model, log, env).run(question)
+                    if team:
+                        try:
+                            plan = supervisor.plan_for(question)
+                        except ValueError as exc:
+                            return str(exc), True
+                        async with supervisor.github_session(env, log, stats or trace) as (remote, _):
+                            result = await supervisor.run_team(plan, runtime, remote, log, issue_handler,
+                                                               provider=provider, model=model)
+                            remote.report()
+                            return result
                     if question:
                         if __package__:
                             from .agent import ask
@@ -162,6 +178,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", type=Path, metavar="DIR",
                         help="Select the local codebase server. Defaults to Ollama for questions.")
+    parser.add_argument("--mcp-config", type=Path, help="Trusted JSON file for additional stdio servers in chat.")
     parser.add_argument("--no-auto-rag", action="store_true",
                         help="Disable automatic local indexing and retrieval. Manual commands remain available.")
     parser.add_argument("--authenticated", action="store_true",
@@ -194,6 +211,8 @@ if __name__ == "__main__":
         parser.error("--repo requires --chat or --ask.")
     if args.prompt_args is not None and (not args.prompt or not isinstance(args.prompt_args, dict)):
         parser.error("Use --arguments with --prompt and a JSON object.")
+    if args.mcp_config and not args.chat:
+        parser.error("--mcp-config requires --chat.")
     if args.chat and (args.tool or args.schema):
         parser.error("--chat cannot be combined with a tool or --schema.")
     if args.thread_id is not None and (not args.chat or not args.thread_id.strip()):
@@ -219,7 +238,8 @@ if __name__ == "__main__":
             question=args.ask, model=args.model, provider=args.provider, interactive=args.chat,
             thread_id=args.thread_id, authenticated=args.authenticated, http=args.http,
             stats=args.stats, catalog=args.catalog, read=args.read, prompt=args.prompt,
-            overview=args.overview, repo=args.repo, workspace=args.workspace, auto_rag=not args.no_auto_rag))
+            overview=args.overview, repo=args.repo, workspace=args.workspace, auto_rag=not args.no_auto_rag,
+            mcp_config=args.mcp_config))
     except (ExceptionGroup, OSError) as exc:
         while isinstance(exc, BaseExceptionGroup):
             exc = exc.exceptions[0]

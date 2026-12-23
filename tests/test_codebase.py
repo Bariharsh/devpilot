@@ -64,7 +64,7 @@ class CodebaseTests(IsolatedAsyncioTestCase):
             catalog = await discover(session, info)
             self.assertIn("codebase://tree", catalog["resources"])
             tools = {t.name for t in (await session.list_tools()).tools}
-            self.assertEqual(len(tools), 10)
+            self.assertEqual(len(tools), 14)
             self.assertNotIn("create_issue", tools)
             self.assertEqual((await call("list_directory", path="src/"))["paths"], ["src/app.py"])
             self.assertIn("src/app.py", (await call("get_project_structure"))["paths"])

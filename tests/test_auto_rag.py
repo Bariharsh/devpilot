@@ -36,6 +36,17 @@ class AutoRagTests(IsolatedAsyncioTestCase):
         for text in ("hello", "/read app.py", "Please update app.py", "Can you fix this?"):
             self.assertFalse(relevant(text))
 
+    async def test_quiet_unchanged_refresh(self):
+        logs = []
+        self.runtime.log = logs.append
+        same = result({"chunks": 1, "updated": 0, "removed": 0})
+        self.session.call_tool.side_effect = [same, same, READY]
+        async with automatic(self.runtime, False, True):
+            for _ in range(3):
+                await self.runtime.auto_rag.start()
+        self.assertEqual(len(logs), 2)
+        self.assertIn("1 updated", logs[-1])
+
     async def test_offline(self):
         with patch("client.auto_rag.URI_FILE", Path("/nonexistent/uri")):
             async with automatic(self.runtime, False, True):

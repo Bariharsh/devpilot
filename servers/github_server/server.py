@@ -8,6 +8,7 @@ from typing import Annotated, Any, Literal
 
 import httpx
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import Field
 
 if __package__:
@@ -34,6 +35,10 @@ async def get_with_retry(client, path, params):
     return await client.get(path, params=params)
 
 
+class GitHubError(ToolError, ValueError):
+    """Expected API failures with safe messages for MCP clients."""
+
+
 async def github(path: str, *, payload=None, **params):
     headers = {"Accept": "application/vnd.github+json"}
     if token := os.getenv("GITHUB_TOKEN"):
@@ -47,16 +52,22 @@ async def github(path: str, *, payload=None, **params):
                 response = await client.post(path, json=payload)
     except httpx.RequestError as exc:
         if payload is not None:
-            raise ValueError("Issue status unknown. Check GitHub before retrying.") from exc
-        raise ValueError("Could not reach GitHub. Check your connection.") from exc
+            raise GitHubError("Issue status unknown. Check GitHub before retrying.") from exc
+        raise GitHubError("Could not reach GitHub. Check your connection.") from exc
     if not response.is_success:
         if response.status_code in {403, 429, 503}:
             retry = response.headers.get("retry-after")
             reset = response.headers.get("x-ratelimit-reset")
             if retry:
-                raise ValueError(f"GitHub rate limit. Retry after {retry} seconds.")
+                raise GitHubError(f"GitHub rate limit. Retry after {retry} seconds.")
             if reset and response.headers.get("x-ratelimit-remaining") == "0":
-                raise ValueError(f"GitHub rate limit. Reset at Unix time {reset}.")
+                raise GitHubError(f"GitHub rate limit. Reset at Unix time {reset}.")
+        if response.status_code == 404 and path.startswith("/repos/"):
+            target = "/".join(path.split("/")[2:4])
+            raise GitHubError(
+                f"GitHub 404 for {target}. Check /repo OWNER/REPO and the requested resource. "
+                "For private repositories use --authenticated with a token that has access."
+            )
         errors = {
             422: "GitHub rejected the request. Check fields and repository settings.",
             401: "GitHub rejected GITHUB_TOKEN.",
@@ -65,7 +76,7 @@ async def github(path: str, *, payload=None, **params):
             409: "Repository may have no commits yet.",
             429: "GitHub rate limit reached. Retry later.",
         }
-        raise ValueError(errors.get(response.status_code, f"GitHub HTTP {response.status_code}"))
+        raise GitHubError(errors.get(response.status_code, f"GitHub HTTP {response.status_code}"))
     return response.json()
 
 
@@ -126,6 +137,23 @@ async def count_repository_files(owner: Owner, repo: Repo) -> dict[str, Any]:
         raise ValueError("GitHub returned an incomplete tree. An exact count is unavailable.")
     return {"repository": f"{owner}/{repo}", "tree_sha": tree["sha"],
             "file_count": sum(entry["type"] == "blob" for entry in tree["tree"])}
+
+
+@mcp.tool()
+async def file_manifest(owner: Owner, repo: Repo) -> dict[str, Any]:
+    """Return regular file paths and Git blob IDs from the default branch."""
+    tree = await github(repository_path(owner, repo) + "/git/trees/HEAD", recursive="1")
+    files = {}
+    partial = tree["truncated"]
+    for row in tree["tree"]:
+        if row["type"] != "blob" or row.get("mode") == "120000":
+            continue
+        if len(files) >= 2000:
+            partial = True
+            break
+        if row["path"].isprintable():
+            files[row["path"]] = row["sha"]
+    return {"files": files, "partial": partial, "tree_sha": tree["sha"]}
 
 
 def require_token():

@@ -1,5 +1,6 @@
 """Local project inspection over stdio. No project files are executed."""
 import ast
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,13 @@ from .workspace import Workspace
 
 Page = Annotated[int, Field(ge=1)]
 Result = dict[str, Any]
+
+
+class Replacement(BaseModel):
+    path: str
+    old_text: str = ""
+    new_text: str
+    create: bool = False
 
 
 class Approval(BaseModel):
@@ -55,6 +63,28 @@ def build_server(root):
     def get_project_structure(depth: Annotated[int, Field(ge=1, le=16)] = 4, page: Page = 1) -> Result:
         """Show a tree of local source paths up to depth, 100 entries per page."""
         return listing("", depth, page)
+
+    @local_tool
+    def file_manifest() -> Result:
+        """Compare eligible workspace files by path and Git blob ID without exposing contents."""
+        paths, partial = workspace.walk()
+        files = {}
+        remaining = 16 * 1024 * 1024
+        for path in paths:
+            if path.endswith("/"):
+                continue
+            try:
+                data = workspace.read(path).encode()
+            except ValueError:
+                partial = True
+                continue
+            remaining -= len(data)
+            if remaining < 0 or len(files) >= 2000:
+                partial = True
+                break
+            header = f"blob {len(data)}\0".encode()
+            files[path] = hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
+        return {"files": files, "partial": partial}
 
     @local_tool
     def read_file(path: str, start_line: Page = 1,
@@ -157,21 +187,45 @@ def build_server(root):
         """Locate concepts described in natural language using ranked keyword matches."""
         return locate(workspace, query, path)
 
+    async def review(ctx, changes, status):
+        if not ctx.client_capabilities or not ctx.client_capabilities.elicitation:
+            raise ToolError("Editing requires interactive approval.")
+        preview = "\n".join(c.preview() for c in changes)
+        if len(preview) > 100000:
+            raise ToolError("Diff too large for one review. Split the change.")
+        answer = await ctx.elicit(f"Workspace: {str(workspace.root)!r}\n{preview}", Approval)
+        paths = [c.path for c in changes]
+        target = {"path": paths[0]} if len(paths) == 1 else {"paths": paths}
+        if answer.action != "accept" or not answer.data.apply_change:
+            return {"status": "cancelled", **target}
+        return {"status": status, **target, "backup": edits.commit(workspace, changes)}
+
     @mcp.tool()
     async def edit_file(path: str, new_text: str, ctx: Context,
                         old_text: str = "", create: bool = False) -> Result:
         """Replace a unique exact old_text or create a new file with create=true. Requires terminal approval."""
-        if not ctx.client_capabilities or not ctx.client_capabilities.elicitation:
-            raise ToolError("Editing requires an interactive client with approval support.")
         try:
             change = edits.plan(workspace, path, old_text, new_text, create)
-            message = f"Workspace: {str(workspace.root)!r}\n{change.preview()}"
-            answer = await ctx.elicit(message, Approval)
-            if answer.action != "accept" or not answer.data.apply_change:
-                return {"status": "cancelled", "path": change.path}
-            edits.apply(workspace, change)
-            return {"status": "created" if create else "updated", "path": change.path}
-        except ValueError as error:
+            return await review(ctx, [change], "created" if create else "updated")
+        except (ValueError, OSError) as error:
+            raise ToolError(str(error)) from None
+
+    @mcp.tool()
+    async def edit_files(changes: Annotated[list[Replacement], Field(min_length=1, max_length=12)],
+                         ctx: Context) -> Result:
+        """Apply exact replacements in order as one reviewed change set."""
+        try:
+            staged = edits.changeset(workspace, [c.model_dump() for c in changes])
+            return await review(ctx, staged, "updated")
+        except (ValueError, OSError) as error:
+            raise ToolError(str(error)) from None
+
+    @mcp.tool()
+    async def rollback(backup: str, ctx: Context) -> Result:
+        """Review and reverse a backup only if current files still match."""
+        try:
+            return await review(ctx, edits.rollback_plan(workspace, backup), "reverted")
+        except (ValueError, OSError) as error:
             raise ToolError(str(error)) from None
 
     @local_tool
@@ -196,6 +250,12 @@ def build_server(root):
                 manifests[file] = [line.strip() for line in data.splitlines()
                                    if line.strip() and not line.lstrip().startswith(("#", "-"))]
         return {"manifests": manifests, "scan_truncated": truncated}
+
+    @local_tool
+    def get_impact(symbol: str, depth: Annotated[int, Field(ge=1, le=4)] = 2) -> Result:
+        """Trace possible inbound and outbound calls/imports by symbol. Static name matches can be ambiguous."""
+        from .relationships import impact
+        return impact(workspace, symbol, depth)
 
     @mcp.tool()
     async def index_workspace(ctx: Context) -> Result:

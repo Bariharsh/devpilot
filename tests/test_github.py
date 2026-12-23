@@ -15,6 +15,11 @@ class GitHubTests(IsolatedAsyncioTestCase):
             get.assert_awaited_once_with("/repos/example/demo/issues", state="open",
                                          per_page=20, page=2)
 
+    async def test_missing_repo_is_expected_mcp_error(self):
+        with patch.object(httpx.AsyncClient, "get", return_value=httpx.Response(404)):
+            with self.assertRaisesRegex(server.ToolError, "404 for example/demo.*--authenticated"):
+                await server.get_commit_history("example", "demo")
+
     async def test_denied_access(self):
         with patch.object(httpx.AsyncClient, "get", return_value=httpx.Response(403)):
             with self.assertRaisesRegex(ValueError, "permissions"):
