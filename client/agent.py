@@ -132,6 +132,8 @@ async def local_command(client, text):
             return result.content[0].text, True
         return json.dumps(result.structured_content), False
     commands = {
+        "/index": ("index_workspace", {}),
+        "/semantic": ("semantic_search", {"query": value}),
         "/tree": ("get_project_structure", {}),
         "/deps": ("get_dependencies", {}),
         "/find": ("find_function", {"function_name": value}),
@@ -141,7 +143,7 @@ async def local_command(client, text):
         "/ls": ("list_directory", {"path": value}),
     }
     if command not in commands:
-        return "Use /tree /deps /ls /read PATH /find NAME /locate WORDS /search TEXT /edit JSON /onboard /catalog /clear /exit", True
+        return "Use /index /semantic QUERY /rag QUESTION /tree /deps /ls /read PATH /find NAME /locate WORDS /search TEXT /edit JSON /onboard /catalog /clear /exit", True
     name, args = commands[command]
     result = await client.call_tool(name, args)
     if result.is_error:
@@ -149,12 +151,18 @@ async def local_command(client, text):
     return json.dumps(result.structured_content, indent=2), False
 
 
-async def grounded_answer(client, llm, question, log):
-    """Recover from a model printing pseudo-calls by performing a real search."""
-    lookup = await client.call_tool("locate_code", {"query": question})
+async def grounded_answer(client, llm, question, log, *, semantic=False):
+    """Answer from retrieved workspace excerpts without giving the model tool access."""
+    lookup = await client.call_tool("semantic_search" if semantic else "locate_code", {"query": question})
     if lookup.is_error:
+        if semantic:
+            return lookup.content[0].text, True
         return "No verified tool output. Try /locate with specific keywords.", True
     evidence = lookup.structured_content
+    if evidence.get("stale_files_skipped"):
+        log("Changed files skipped. Run /index to refresh.")
+    if not evidence["matches"] and semantic:
+        return "No current excerpts. Run /index to refresh changed files.", True
     if not evidence["matches"]:
         return "No matching text in the scanned files. Try /tree or a different keyword. No files changed.", False
     matches = evidence["matches"][:5]
@@ -169,6 +177,9 @@ async def grounded_answer(client, llm, question, log):
     answer = reply.text.strip()
     if not answer or PSEUDO_CALL.search(answer):
         answer = json.dumps(matches, indent=2)
+    if semantic:
+        sources = "\n".join(f"- {m['path']}:{m['line']}-{m['end_line']}" for m in matches)
+        return f"{answer}\n\nRetrieved source ranges\n{sources}", False
     return f"{answer}\nLocal matches: {refs}\nNo files changed.", False
 
 
@@ -180,9 +191,14 @@ async def ask(session, tools, question, model, log, *, provider="groq",
     client = session if isinstance(session, Runtime) else None
     context = ""
     local = client is not None and client.workspace is not None
+    rag_question = local and question.split(" ", 1)[0] == "/rag"
     if local:
         try:
-            if question == "/onboard":
+            if rag_question:
+                question = question.partition(" ")[2].strip()
+                if not question:
+                    return "Use /rag QUESTION.", True
+            elif question == "/onboard":
                 prompt = await client.session.get_prompt("explain_project", {})
                 question = prompt.messages[0].content.text
             elif question.startswith("/"):
@@ -274,10 +290,12 @@ async def ask(session, tools, question, model, log, *, provider="groq",
             raise AgentError("Reached the four-call limit. Try a narrower question.")
 
     prompt = LOCAL_SYSTEM if local else SYSTEM + policy + context
-    agent = create_agent(llm, functions, system_prompt=prompt, middleware=[trace_model, check_calls],
-                         checkpointer=checkpointer)
-    config = {"configurable": {"thread_id": thread_id}} if checkpointer is not None else None
     try:
+        if rag_question:
+            return await grounded_answer(client, llm, question, log, semantic=True)
+        agent = create_agent(llm, functions, system_prompt=prompt, middleware=[trace_model, check_calls],
+                             checkpointer=checkpointer)
+        config = {"configurable": {"thread_id": thread_id}} if checkpointer is not None else None
         result = await agent.ainvoke({"messages": [{"role": "user", "content": question}]}, config=config)
         last = result["messages"][-1]
         if local and last.type == "ai" and (PSEUDO_CALL.search(last.text) or not count):

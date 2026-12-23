@@ -34,7 +34,7 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
     if authenticated:
         key = "authenticated:" + key
     label = f"saved thread {thread_id}" if thread_id else "temporary chat"
-    commands = "/tree /deps /find NAME /locate WORDS /onboard" if local else "/repo /overview /brief /refresh"
+    commands = "/index /semantic QUERY /rag QUESTION /tree /deps /find NAME /locate WORDS /onboard" if local else "/repo /overview /brief /refresh"
     print(f"DevPilot · {provider} · {label} · {commands} /clear /exit")
     async with memory(bool(thread_id)) as saver:
         db = saver.conn if thread_id and session is not None and not local else None

@@ -475,3 +475,65 @@ same directory. Edits replace the file inode and preserve ordinary mode bits.
 Review the diff before approving. No automatic deletion or shell command is
 available. Local mode defaults to Ollama. Explicit Groq use sends matching
 source excerpts to the cloud. File name filters cannot detect embedded secrets.
+
+## Phase 10 · Local code search and retrieval-augmented generation
+
+With Ollama running, open a terminal in DevPilot. The PostgreSQL helper uses
+[pgserver](https://pypi.org/project/pgserver/) in an isolated Python 3.11
+environment managed by uv. DevPilot itself stays on Python 3.14.
+
+```bash
+uv sync --locked
+ollama pull all-minilm
+ollama pull llama3.2
+uv run scripts/postgres.py
+```
+
+Keep that terminal open. In a second terminal in DevPilot, start a chat.
+Replace the dot with a quoted project directory to explore another workspace.
+
+```bash
+uv run python -m client.cli --workspace . --provider ollama --chat --trace
+```
+
+```text
+/index
+/semantic How does the client connect to the MCP server?
+/rag Where does the client save chat history?
+/exit
+```
+
+- **/index** calls the index_workspace MCP tool. It fingerprints allowed files,
+  splits Python at definitions and decorators, and uses short line windows for
+  long blocks, other languages and incomplete Python. Ollama embeds normalized
+  text as 384 numbers. PostgreSQL stores vectors, searchable terms, file paths,
+  symbols, hashes and line ranges. Rerun after edits to replace changed chunks
+  and remove deleted files in one transaction.
+- **/semantic** calls semantic_search. PostgreSQL ranks chunks by pgvector
+  cosine distance and English full-text relevance. Reciprocal rank fusion adds
+  the two rank contributions. DevPilot rereads the files and skips stale hits.
+- **/rag** runs the same retrieval, then sends up to five excerpts and the
+  question to the selected model for a single answer outside chat memory.
+  Review the retrieved line ranges to verify model claims. Ordinary chat
+  remains available without an index.
+
+Index data persists under the DevPilot .devpilot directory after Ctrl+C.
+Treat it as sensitive. Workspace filters skip hidden files and common sensitive
+names but do not parse .gitignore or detect secrets inside source. Selecting
+Groq sends retrieved excerpts to Groq. Embeddings always use local Ollama.
+
+Use smaller directories for large projects. Limits include 256 KiB per file,
+16 MiB of scanned text and 4,000 changed chunks per run. Long lines and
+embedding inputs are shortened. Keyword matching favors English identifiers.
+
+After indexing DevPilot itself, run the five-question retrieval check and the
+optional live integration test with both services running.
+
+```bash
+uv run python -m scripts.evaluate_rag
+DEVPILOT_TEST_RAG=1 uv run python -m unittest tests.test_rag
+```
+
+Hit@5 counts questions whose expected file appears in the first five chunks.
+MRR@5 averages the reciprocal of its first rank, with zero for misses.
+These checks measure retrieval on a small example, independent of answer quality.

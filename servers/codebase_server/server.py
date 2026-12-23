@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver import Context
 from pydantic import BaseModel, Field
 
-from . import edits
+from . import edits, rag
 from .search import locate
 
 from .workspace import Workspace
@@ -170,6 +170,17 @@ def build_server(root):
                 manifests[file] = [line.strip() for line in data.splitlines()
                                    if line.strip() and not line.lstrip().startswith(("#", "-"))]
         return {"manifests": manifests, "scan_truncated": truncated}
+
+    @mcp.tool()
+    async def index_workspace(ctx: Context) -> Result:
+        """Incrementally embed allowed local source files with Ollama into PostgreSQL."""
+        return await rag.index(workspace, ctx.report_progress)
+
+    @mcp.tool()
+    async def semantic_search(query: Annotated[str, Field(min_length=1, max_length=2000)],
+                              limit: Annotated[int, Field(ge=1, le=10)] = 5) -> Result:
+        """Retrieve local source by meaning and keywords from the existing index."""
+        return await rag.search(workspace, query, limit)
 
     @mcp.resource("codebase://tree", mime_type="application/json")
     def project_tree() -> str:
