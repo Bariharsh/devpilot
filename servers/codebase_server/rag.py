@@ -282,6 +282,9 @@ async def search(workspace, query, limit=5):
                    for m in matches):
             matches.insert(0, definition)
     matches = matches[:limit]
-    return {"matches": [expand(m, verified[m["path"]]) for m in matches],
+    from .relationships import enrich
+    excerpts = [expand(m, verified[m["path"]]) for m in matches]
+    excerpts = await asyncio.to_thread(enrich, workspace, query, excerpts, limit)
+    return {"matches": excerpts,
             "stale_files_skipped": len(stale), "cache_hit": cached, "model": MODEL,
             "reranker": "TinyBERT" if ADVANCED else None, "query_used": expanded}

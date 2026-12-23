@@ -9,12 +9,12 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 if __package__:
-    from . import supervisor
+    from . import supervisor, workflows
     from .auto_rag import automatic
     from .connection import collect, connect, discover
     from .runtime import Runtime, valid_repo
 else:
-    import supervisor
+    import supervisor, workflows
     from auto_rag import automatic
     from connection import collect, connect, discover
     from runtime import Runtime, valid_repo
@@ -50,9 +50,10 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
         if trace:
             print(message, file=sys.stderr)
 
+    flow = workspace is not None and question and workflows.handles(question)
     team = workspace is not None and question and supervisor.requested(question)
     if workspace is not None:
-        if http or (authenticated and not interactive and not team) or overview or repo or tool in {"create_issue", "repository_brief"}:
+        if http or (authenticated and not interactive and not team and not flow) or overview or repo or tool in {"create_issue", "repository_brief"}:
             return "Use --workspace --chat for authenticated GitHub switching. Remove HTTP and standalone GitHub options.", True
         workspace = Path(workspace).expanduser().resolve()
         if not workspace.is_dir() or workspace in (Path("/"), Path.home()):
@@ -137,6 +138,8 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                         return await chat(runtime, tools, model, log, provider, thread_id,
                                           authenticated=authenticated, issue_handler=issue_handler,
                                           github_env=env if workspace else None, mcp_config=mcp_config)
+                    if flow:
+                        return await workflows.Workflow(runtime, tools, provider, model, log, env).run(question)
                     if team:
                         try:
                             plan = supervisor.plan_for(question)

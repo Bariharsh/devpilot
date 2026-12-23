@@ -257,10 +257,10 @@ async def analyze_sources(plan, state, local, remote, provider, model):
     from langchain_ollama import ChatOllama
     import groq
     if __package__:
-        from . import citations, groq_limits
+        from . import citations, groq_limits, models
         from .agent import groq_key
     else:
-        import citations, groq_limits
+        import citations, groq_limits, models
         from agent import groq_key
 
     a, b = state["code"]["files"], state["github"]["files"]
@@ -290,12 +290,13 @@ async def analyze_sources(plan, state, local, remote, provider, model):
                  "Label recommendations as suggestions. Never infer missing features from missing paths."),
                 ("human", json.dumps({"question": plan.question, "excerpts": citations.excerpts(evidence)}))]
     try:
+        routing = models.Policy(provider, model, local.log)
         reply = None
         if provider == "groq" and groq_key():
             cloud = ChatGroq(model="openai/gpt-oss-120b" if model in (None, "auto") else model,
                              api_key=groq_key(), max_retries=0, temperature=0, timeout=60)
             try:
-                reply = await groq_limits.infer(cloud.ainvoke, messages)
+                reply = await routing.invoke(cloud.ainvoke, messages, schema=citations.SCHEMA, limit=320)
             except groq.RateLimitError as exc:
                 if model != "auto":
                     return groq_limits.explain(exc, True)
@@ -307,7 +308,7 @@ async def analyze_sources(plan, state, local, remote, provider, model):
                              base_url="http://127.0.0.1:11434", format=citations.SCHEMA,
                              temperature=0, num_predict=320, reasoning=False,
                              client_kwargs={"timeout": 300, "trust_env": False})
-            reply = await llm.ainvoke(messages)
+            reply = await routing.invoke(llm.ainvoke, messages, schema=citations.SCHEMA, limit=320)
         local.record_model(reply.usage_metadata)
         verified = citations.verify(reply.text, evidence, plan.question)
         return "\n".join(verified) or "No additional claims passed source verification."

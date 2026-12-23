@@ -29,13 +29,15 @@ class Discovery:
     def __init__(self, stack, config=None):
         self.stack = stack
         self.config = Config.model_validate_json(Path(config).read_text()).servers if config else {}
-        if any(not name.isidentifier() or name in {"github", "local"} for name in self.config):
+        if any(not name.isidentifier() or name in {"github", "local", "terminal"} for name in self.config):
             raise ValueError("Use unique server identifiers other than github and local.")
         self.connected = {}
 
     async def command(self, text, sessions):
         if text == "/servers":
             catalog = {name: [t.name for t in tools] for name, (_, tools) in sessions.items()}
+            if "local" in sessions:
+                catalog["terminal"] = "available on demand via /detect /test /build /lint /git-status /diff /log"
             if "local" in sessions and "github" not in sessions:
                 catalog["github"] = "available on demand"
             for name in self.config:

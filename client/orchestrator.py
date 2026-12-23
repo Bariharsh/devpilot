@@ -1,7 +1,7 @@
 """Choose one MCP server per chat turn before exposing any model tools."""
 import re
 
-LOCAL = {"/rag", "/semantic", "/index", "/read", "/tree", "/ls", "/find",
+LOCAL = {"/edits", "/rollback", "/impact", "/memory", "/remember", "/forget", "/rag", "/semantic", "/index", "/read", "/tree", "/ls", "/find",
          "/locate", "/deps", "/edit", "/search"}
 GITHUB = {"/repo", "/overview", "/metadata", "/review", "/brief", "/refresh"}
 SWITCH = re.compile(

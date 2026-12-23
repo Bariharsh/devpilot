@@ -7,12 +7,14 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 if __package__:
-    from . import supervisor
+    from . import supervisor, workflows
+    from .jobs import Jobs
     from .discovery import Discovery
     from .agent import ask
     from .orchestrator import choose
 else:
-    import supervisor
+    import supervisor, workflows
+    from jobs import Jobs
     from discovery import Discovery
     from agent import ask
     from orchestrator import choose
@@ -48,8 +50,11 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
     keys = {active: key}
     if local:
         keys["github"] = "github:" + key
+        print("Workflows · /plan /do /fix /test /impact /memory /provider /background /tasks")
         print("Router · /github /local /where · /team OWNER/REPO TASK · /servers")
     async with memory(bool(thread_id)) as saver, AsyncExitStack() as stack:
+        jobs = Jobs()
+        stack.push_async_callback(jobs.close)
         try:
             discovery = Discovery(stack, mcp_config)
         except (ValueError, OSError):
@@ -85,14 +90,31 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
 
         while True:
             try:
-                question = (await asyncio.to_thread(input, "You> ")).strip() if local else input("You> ").strip()
+                question = (await asyncio.to_thread(input, "You> ")).strip() if local or jobs.tasks else input("You> ").strip()
             except EOFError:
                 break
             if question in {"/exit", "/quit"}:
+                await jobs.close()
                 break
             if not question:
                 continue
+            if question.startswith("/provider"):
+                parts = question.split()
+                if len(parts) == 1:
+                    print(f"{provider} · {model or 'default'}")
+                elif len(parts) in (2, 3) and parts[1] in ("groq", "ollama"):
+                    new = parts[1]
+                    model = parts[2] if len(parts) == 3 else "auto"
+                    if provider != new:
+                        keys = {name: value.replace(provider + ":", new + ":", 1)
+                                for name, value in keys.items()}
+                    provider = new
+                    print(f"Provider switched to {provider} · {model}. Selected excerpts may be sent to this model.")
+                else:
+                    print("Use /provider groq|ollama [MODEL]")
+                continue
             if question == "/clear":
+                await jobs.close()
                 for thread in keys.values():
                     await saver.adelete_thread(thread)
                 for client, _ in sessions.values():
@@ -103,6 +125,13 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
                     await db.execute("DELETE FROM active_repos WHERE thread=?", (keys["github"],))
                     await db.commit()
                 print("Conversation cleared.")
+                continue
+            if session and question.split()[0] in {"/background", "/tasks", "/status", "/cancel", "/results"}:
+                print(await jobs.command(question, *sessions[active], model, log, provider))
+                continue
+            if local and workflows.handles(question):
+                answer, failed = await workflows.Workflow(session, tools, provider, model, log, github_env).run(question)
+                print("Error>" if failed else "DevPilot>", answer)
                 continue
             if question == "/servers" or question.split()[0] == "/mcp":
                 try:

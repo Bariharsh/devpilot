@@ -397,7 +397,7 @@ uv run cli.py --workspace .. --prompt explain_project
 2. [connection.py](client/connection.py) starts `servers.codebase_server.server`
    over stdio from DevPilot's own directory. The workspace is passed once
    through the subprocess environment. Tool arguments cannot change it.
-3. [server.py](servers/codebase_server/server.py) registers eleven tools, a static
+3. [server.py](servers/codebase_server/server.py) registers fourteen tools, a static
    resource, a Python module resource template and an onboarding prompt.
 4. [agent.py](client/agent.py) handles shortcuts directly. For natural
    language questions LangChain gives the model the local tools' schemas.
@@ -489,8 +489,8 @@ noninteractive session cancels. Existing files require exactly one old_text
 match. A new file requires an existing parent and a previously unused name.
 The server rechecks contents after approval and stages the replacement in the
 same directory. Edits replace the file inode and preserve ordinary mode bits.
-Review the diff before approving. No automatic deletion or shell command is
-available. Local mode defaults to Ollama. Explicit Groq use sends matching
+Review the diff before approving. Terminal operations use a separate server
+with its own approval. Local mode defaults to Ollama. Explicit Groq use sends matching
 source excerpts to the cloud. File name filters cannot detect embedded secrets.
 
 ## Switching MCP servers in one chat
@@ -792,3 +792,90 @@ The host discovers tool schemas on demand and checks JSON arguments against
 them. Only allowlist read tools you trust. These direct commands do not use
 DevPilot's built-in write approvals. Extra servers are available for explicit
 calls and are outside the supervisor's automatic plan.
+
+## Phase 11.1–11.8 · Workspace development workflows
+
+From DevPilot run `uv sync --locked`. The terminal server requires Linux and
+Bubblewrap at `/usr/bin/bwrap`. Start Ollama for local inference. Install
+`llama3.2` for general questions and `qwen3:8b` for automatic coding requests,
+or set `DEVPILOT_CODER_MODEL` to an installed coding model. From `client` run
+
+```bash
+uv run cli.py --workspace "/path/to/project" --chat --provider ollama --model auto --trace
+```
+
+### Model selection and planning
+
+- `/provider` shows the current choice. Use `/provider groq auto`,
+  `/provider ollama` or `/provider ollama llama3.2` without leaving chat.
+  Switching providers separates chat histories. Workspace notes remain shared.
+- Groq auto selection uses a smaller model for simple requests and planning,
+  a larger model for complex analysis, and local Ollama for coding. If a
+  default or automatic Groq call remains rate limited after the short retry,
+  DevPilot tracks a cooldown and routes inference to Ollama. Explicit model
+  names stay pinned. Tool executions are never replayed to switch providers.
+- The estimated per-task budget defaults to 24,000 tokens. Set
+  `DEVPILOT_TOKEN_BUDGET` before launching to change it. This is a guardrail,
+  not a billing cap. Long tool results and previous turns can be shortened.
+- `/plan Read src/main.py then run tests` previews a model-generated plan.
+  `/do Read src/main.py then run tests` creates and executes a fresh plan.
+  The plan is limited to discovered capabilities and validated arguments.
+  Include a repository name such as `owner/repo` and ask about GitHub issues,
+  commits or pull requests to make those reads available. Use `/team` for
+  comparisons. A plan cannot execute arbitrary shell strings or post issues.
+
+### Multi-file changes and recovery
+
+Use natural language or provide a JSON array of exact replacements.
+
+```text
+/edits [{"path":"a.py","old_text":"old","new_text":"new"},{"path":"b.py","create":true,"new_text":"pass\n"}]
+/rollback BACKUP_ID
+```
+
+One `APPLY` approves the entire preview of up to 12 replacements. The server
+checks the reviewed contents, saves before/after snapshots in
+`.devpilot/backups`, then replaces files individually. A write failure
+triggers reverse-order recovery. This cannot guarantee atomicity across
+a crash. Conflicts stop destructive overwrites. Rollback also requires
+approval and removes a newly created file only if its contents still match.
+Keep backups private. They contain unencrypted source code.
+
+### Terminal and repair loop
+
+`/detect` lists detected project metadata. `/test`, `/build`, `/lint`,
+`/git-status`, `/diff` and `/log` use a separate stdio MCP server.
+Inspect the exact command and type `RUN` for each execution. Project scripts
+can run arbitrary code. Use only projects you trust.
+
+Python uses unittest discovery, compileall and Ruff. Node uses existing npm
+scripts. Other languages can still use text editing and search. Each run
+has a 90-second timeout and a bounded output tail. Checks run without
+network access in a temporary filtered text snapshot with available local
+dependencies mounted read-only. Hidden files, large files, binary assets
+and excluded paths may be missing. Git commands use the workspace read-only.
+If isolation fails, DevPilot stops the command.
+
+`/fix Repair the failing login test` starts with tests, passes failure output
+and selected code to the model and requests a reviewed patch. It retries
+verification after each accepted patch with at most two repair proposals.
+A successful check applies only to that test command and snapshot. Check
+the diff for changes to tests. To undo multiple patches, use the reported
+rollback IDs in reverse order. With Groq selected, code, project notes and
+test output used by the model can leave your machine.
+
+### Memory, relationships and background work
+
+- `/remember Prefer pnpm and preserve the existing design` stores a note.
+  Use `/memory`, `/forget ID` and `/forget all` to manage notes.
+  Detection records project information. Successful checks after edits record
+  a backup reference. These persist per workspace under `.devpilot/projects.sqlite`.
+  `/clear` clears chat and jobs, leaving project notes and backups intact.
+- `/impact login` traverses a NetworkX graph of Python AST and JavaScript
+  and TypeScript Tree-sitter calls and imports. Retrieval includes related
+  lines for dependency questions. Names can collide and dynamic calls or
+  aliasing can be missed. Treat the results as candidates for review.
+- `/background Review how login works` starts a read-only task on the active
+  server. Use `/tasks`, `/status 1`, `/results 1` and `/cancel 1`.
+  Three jobs can run at once. Up to 30 results stay in memory until chat ends.
+  Jobs have no edit, issue creation or terminal approval capabilities.

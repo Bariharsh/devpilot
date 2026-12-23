@@ -42,6 +42,7 @@ class Runtime:
         self.repo = None
         self.workspace = None
         self.auto_rag = None
+        self.background = False
         self.catalog = {"prompts": []}
         self.cache = OrderedDict()
         self.pending = {}
@@ -100,8 +101,8 @@ class Runtime:
             path = " " + json.dumps(args.get("path", ""))
         self.log(f"→ tools/call {name}{path}")
         result = await self.session.call_tool(name, args, progress_callback=progress)
-        if (self.auto_rag and name == "edit_file" and not result.is_error
-                and result.structured_content.get("status") in {"created", "updated"}):
+        if (self.auto_rag and name in {"edit_file", "edit_files", "rollback"} and not result.is_error
+                and result.structured_content.get("status") in {"created", "updated", "reverted"}):
             self.auto_rag.start(changed=True)
         self.log(f"← {name} {'failed' if result.is_error else 'succeeded'} ({monotonic()-start:.3f}s)")
         return result
@@ -157,7 +158,7 @@ async def route(runtime, question):
     explicit = re.search(rf" ({REPO})[?]?$", text)
     if explicit and valid_repo(explicit[1]):
         runtime.repo = explicit[1]
-    if not runtime.repo and sys.stdin.isatty():
+    if not runtime.repo and not runtime.background and sys.stdin.isatty():
         choice = input("Repository (OWNER/REPO, blank cancels)> ").strip()
         if valid_repo(choice):
             runtime.repo = choice
@@ -174,7 +175,7 @@ async def route(runtime, question):
         return json.dumps(data, indent=2, ensure_ascii=False), failed
     args = {"owner": owner, "repo": repo}
     if not count:
-        args["interactive"] = sys.stdin.isatty()
+        args["interactive"] = not runtime.background and sys.stdin.isatty()
     result = await runtime.call_tool("count_repository_files" if count else "repository_brief", args)
     if result.is_error:
         return result.content[0].text, True
