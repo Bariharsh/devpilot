@@ -5,7 +5,7 @@ import secrets
 import stat
 from dataclasses import dataclass
 
-from .workspace import MAX_BYTES, source
+from .workspace import MAX_BYTES, check_text
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,7 @@ class Change:
 
 def plan(workspace, path, old_text, new_text, create):
     names = workspace.names(path)
-    if not names or not source(names[-1]) or path.endswith("/"):
+    if not names or path.endswith("/"):
         raise ValueError("Use a supported project file path.")
     path = "/".join(names)
     if create:
@@ -45,7 +45,8 @@ def plan(workspace, path, old_text, new_text, create):
         if (before and not old_text) or before.count(old_text) != 1:
             raise ValueError("old_text must match exactly once. Read the file and include more context.")
         after = before.replace(old_text, new_text, 1)
-    if before == after or not after or "\x00" in after or len(after.encode()) > MAX_BYTES:
+    check_text(after)
+    if before == after or not after or len(after.encode()) > MAX_BYTES:
         raise ValueError("Change must produce different, nonempty UTF-8 text within 256 KiB.")
     return Change(path, before, after)
 

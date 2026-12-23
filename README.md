@@ -397,7 +397,7 @@ uv run cli.py --workspace .. --prompt explain_project
 2. [connection.py](client/connection.py) starts `servers.codebase_server.server`
    over stdio from DevPilot's own directory. The workspace is passed once
    through the subprocess environment. Tool arguments cannot change it.
-3. [server.py](servers/codebase_server/server.py) registers eight tools, a static
+3. [server.py](servers/codebase_server/server.py) registers ten tools, a static
    resource, a Python module resource template and an onboarding prompt.
 4. [agent.py](client/agent.py) handles shortcuts directly. For natural
    language questions LangChain gives the model the local tools' schemas.
@@ -406,7 +406,7 @@ uv run cli.py --workspace .. --prompt explain_project
    opens files relative to a directory descriptor. Python's AST parser reads
    syntax without importing the project. This lets find_function distinguish
    a definition from a comment or call. Search_code uses literal text
-   across supported file types. Local reads bypass the GitHub cache.
+   across eligible UTF-8 files. Local reads bypass the GitHub cache.
 
 Use `/onboard` in chat to run the prompt through the agent. For a single question:
 
@@ -422,7 +422,10 @@ uv run cli.py --workspace .. --ask "Where is ask defined? Cite the file and line
   separated by workspace and provider. Use temporary chat for sensitive work.
 - Select a trusted project folder on Linux. The local server supports reviewed text edits. It does not run shell commands,
   authenticate to GitHub or expose a local HTTP endpoint.
-  Only supported source and documentation formats are readable.
+  Files can use any extension or no extension. Discovery samples the first 4 KiB,
+  then reads, searches, indexing and reviewed edits validate the whole text.
+  `/find` uses Python ASTs and heuristic declaration matching for other languages.
+  Use `/search` to find literal identifiers when syntax is unfamiliar.
   Hidden names, common secret filenames, build outputs, virtual environments,
   symlinks, multi-link files and special files are excluded. Filters do not
   implement .gitignore or detect credentials embedded in otherwise allowed source.
@@ -456,6 +459,20 @@ The workspace boundary and excluded files still apply.
   When it prints a simulated tool call or skips tool use, the client can run
   locate_code and request an answer grounded in real excerpts.
 
+### Groq usage during edits
+
+A single edit can make several model requests. Each may include tool schemas,
+conversation history and previous file reads. For common edit instructions such
+as "Change the label in src/pages/index.astro", DevPilot sends a smaller tool
+list, up to two short earlier exchanges and bounded tool results to Groq.
+Use a path and a specific change to reduce searches.
+
+On HTTP 429 the agent retries only the rejected inference once if Groq provides
+a Retry-After of at most 15 seconds. Longer waits are reported to the terminal.
+If there is no delay header, consult [Groq rate limits](https://console.groq.com/docs/rate-limits).
+For exact edits use the command below without consuming model tokens. To use a
+local model instead, restart your workspace chat with `--provider ollama`.
+
 ### Edit files with an approval preview
 
 Ask for a change in chat, or use a direct JSON draft to bypass the model:
@@ -475,3 +492,195 @@ same directory. Edits replace the file inode and preserve ordinary mode bits.
 Review the diff before approving. No automatic deletion or shell command is
 available. Local mode defaults to Ollama. Explicit Groq use sends matching
 source excerpts to the cloud. File name filters cannot detect embedded secrets.
+
+## Switching MCP servers in one chat
+
+From the client directory, launch a workspace chat.
+
+```bash
+uv run cli.py --workspace /path/to/project --chat --trace --provider groq
+```
+
+```text
+What is this local project about?
+Use GitHub MCP
+/repo fastapi/fastapi
+Show recent commits
+/where
+/local
+/tree
+/github /overview
+```
+
+The chat starts on local files. A rule-based router starts GitHub MCP on
+demand for GitHub commands and common requests about commits, issues and pull
+requests. Ambiguous follow-ups stay on the active server. Use `/github` or
+`/local` alone or before a question to override the route. Each turn uses
+one server. Separate tool lists and conversation histories prevent a local
+file path from being interpreted as a GitHub tool argument from a previous
+turn. `/clear` clears both histories and the selected repository.
+
+Public repository reads work without a token. Add `--authenticated` to the
+workspace chat command for private GitHub access and approved issue creation.
+The GitHub token goes only to the GitHub server. Local edits and issue creation
+keep their respective terminal approvals. The selected LLM provider is shared
+by both routes. Groq receives questions and any excerpts or results used by
+the model. Automatic routing is limited to interactive workspace chat.
+
+## Automatic workspace retrieval
+
+Start PostgreSQL with `uv run scripts/postgres.py` from DevPilot. From the client
+directory use `uv run cli.py --chat --workspace /path/to/project --trace`.
+Ask normal questions without typing `/index` or `/rag`.
+
+- Chat starts indexing in the background, checks again every 30 seconds and
+  refreshes after approved edits. Ordinary questions also trigger a freshness
+  check. During a long build, chat uses existing MCP file tools.
+- If PostgreSQL or embeddings are unavailable, ordinary chat uses local tools
+  and retries on later checks. Exiting chat cancels unfinished background work.
+- Normal questions can supply up to three retrieved excerpts to the selected
+  model. Retrieved ranges show where context came from. Use `/rag` for the
+  stricter quotation checks. Explicit `/semantic` and `/rag` wait for indexing.
+- One-shot `--ask` questions wait for their refresh. Use `--no-auto-rag` to
+  disable background and automatic retrieval while keeping manual commands.
+- Index data persists locally. Groq can receive automatically selected excerpts.
+  Select only workspaces you trust and use Ollama for local inference.
+
+## Phase 10 · Local code search and retrieval-augmented generation
+
+With Ollama running, open a terminal in DevPilot. The PostgreSQL helper uses
+[pgserver](https://pypi.org/project/pgserver/) in an isolated Python 3.11
+environment managed by uv. DevPilot itself stays on Python 3.14.
+
+```bash
+uv sync --locked
+ollama pull all-minilm
+ollama pull llama3.2
+uv run scripts/postgres.py
+```
+
+Keep that terminal open. In a second terminal in DevPilot, start a chat.
+Replace the dot with a quoted project directory to explore another workspace.
+
+```bash
+uv run python -m client.cli --workspace . --provider ollama --chat --trace
+```
+
+```text
+/index
+/semantic How does the client connect to the MCP server?
+/rag Where does the client save chat history?
+/exit
+```
+
+- **/index** calls the index_workspace MCP tool. It fingerprints allowed files,
+  splits Python at definitions and decorators, and uses short line windows for
+  long blocks, other languages and incomplete Python. In basic mode Ollama embeds normalized
+  text as 384 numbers. PostgreSQL stores vectors, searchable terms, file paths,
+  symbols, hashes and line ranges. Rerun after edits to replace changed chunks
+  and remove deleted files in one transaction.
+- **/semantic** calls semantic_search. PostgreSQL ranks chunks by pgvector
+  cosine distance and English full-text relevance. Reciprocal rank fusion adds
+  the two rank contributions. DevPilot rereads the files and skips stale hits.
+- **/rag** runs the same retrieval, then can send up to five excerpts and the
+  question to the selected model for a single answer outside chat memory.
+  Review the retrieved line ranges to verify model claims. Ordinary chat
+  remains available without an index.
+
+Index data persists under the DevPilot .devpilot directory after Ctrl+C.
+Treat it as sensitive. Workspace filters skip hidden files and common sensitive
+names but do not parse .gitignore or detect secrets inside source. Selecting
+Groq sends retrieved excerpts to Groq. Embeddings stay local in both modes.
+
+Use smaller directories for large projects. Limits include 256 KiB per file,
+16 MiB of scanned text and 4,000 changed chunks per run. Long lines and
+embedding inputs are shortened. Keyword matching favors English identifiers.
+
+After indexing DevPilot itself, run the five-question retrieval check and the
+optional live integration test with both services running.
+
+```bash
+uv run python -m scripts.evaluate_rag
+DEVPILOT_TEST_RAG=1 uv run python -m unittest tests.test_rag
+```
+
+Hit@5 counts questions whose expected file appears in the first five chunks.
+MRR@5 averages the reciprocal of its first rank, with zero for misses.
+These checks measure retrieval on a small example, independent of answer quality.
+
+### HNSW and repeated queries
+
+The first automatic or manual refresh upgrades the database. PostgreSQL builds a cosine
+HNSW index (m 16, ef_construction 128) and a GIN index for keyword matching.
+Search requests up to 64 candidates from each method with ef_search 160.
+PostgreSQL can choose an exact scan for small projects. If workspace filtering
+leaves too few vector neighbors, DevPilot retries with an exact distance sort.
+Approximate search may miss relevant results even when the list is full.
+
+Within one MCP server process, two 128-entry LRU caches reuse query embeddings
+and ranked metadata. A committed index change invalidates the affected workspace's
+rankings. Each search rechecks source fingerprints, including on cache hits.
+Use `/index` to request an immediate refresh. Restarting chat clears
+memory caches. Separate CLI invocations start fresh processes.
+
+The retrieval evaluator reports first and repeated query times excluding answer
+generation. The cosine cutoff of 0.25 for hits without keyword evidence is a
+heuristic. Review citations, especially for questions outside the project.
+
+### Local code models, reranking and citation checks
+
+In the DevPilot directory, install the CPU dependencies and pinned model weights.
+
+```bash
+uv sync --locked
+uv run python scripts/install_models.py
+uv run scripts/postgres.py
+```
+
+In a second terminal, start chat and ask a question.
+
+```bash
+uv run python -m client.cli --workspace . --chat --trace
+```
+
+```text
+Where is the DB connection opened?
+/rag How does the client load conversation memory?
+```
+
+With both models installed, DevPilot uses local quantized ONNX inference.
+[Jina v2 base code](https://huggingface.co/jinaai/jina-embeddings-v2-base-code)
+maps code and questions to 768-dimensional vectors in a separate PostgreSQL
+schema. The original MiniLM index is preserved. Set `DEVPILOT_RAG=basic`
+before the CLI command to use the original 384-dimensional Ollama model
+and skip neural reranking. This mode is also used without the downloaded files.
+Index each mode separately. No model weights are committed.
+
+1. A small vocabulary expands abbreviations such as DB and PR while keeping
+   identifiers intact. This rewrite does not resolve conversational references.
+2. Hybrid search supplies up to twelve verified candidates to the
+   [TinyBERT cross-encoder](https://huggingface.co/Xenova/ms-marco-TinyBERT-L-2-v2).
+   It scores question and code together. Its rank is blended with hybrid rank.
+   A third 128-entry LRU cache reuses scores for unchanged candidates.
+3. Excerpts include up to four neighboring lines per side and up to two related
+   simple imports from the first 100 lines. Bounds keep prompts small.
+4. For simple questions about an unambiguous uppercase constant, the CLI can
+   return the literal assignment directly. Otherwise the model supplies claims
+   and quotes. DevPilot checks the excerpt number, exact quote, shared terms,
+   numeric values and setting relevance, then computes line references locally.
+   Unsupported claims are dropped. These checks cannot prove logical entailment.
+   With Groq, expanded excerpts and imports may be sent to the provider.
+
+Run both evaluations from DevPilot. The first needs a current DevPilot index.
+The second tests answers against a fixed configuration excerpt with local
+Ollama llama3.2, independently of retrieval.
+
+```bash
+uv run python -m scripts.evaluate_rag
+uv run python -m scripts.evaluate_answers
+```
+
+The answer checks cover nine direct configuration lookups, one missing fact and two function questions.
+They check expected values and exact lines or abstention. They do not estimate
+accuracy on arbitrary code explanations. The neural models increase CPU work
+on initial indexing and uncached queries.

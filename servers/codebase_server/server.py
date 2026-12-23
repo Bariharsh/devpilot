@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver import Context
 from pydantic import BaseModel, Field
 
-from . import edits
+from . import edits, rag
 from .search import locate
 
 from .workspace import Workspace
@@ -76,13 +76,19 @@ def build_server(root):
     def scan(query, path, functions, case_sensitive):
         if not query.strip():
             raise ValueError("Provide a nonempty search term.")
+        declaration = re.compile(
+            r"^\s*(?:(?:export|default|public|private|protected|static|async|pub|unsafe|inline|suspend)\s+)*"
+            r"(?:(?:function\s*\*?|defp?|fn|fun|func|sub|proc|routine)\s+(?:\([^)]*\)\s+)?"
+            r"|(?:const|let|var)\s+)" + re.escape(query) + r"\b"
+        ) if functions else None
         entries, truncated = workspace.walk(path)
         matches = []
+        references = []
         skipped = 0
         needle = query if case_sensitive else query.casefold()
         budget = 8 * 1024 * 1024
         for file in entries:
-            if file.endswith("/") or (functions and not file.endswith((".py", ".pyi"))):
+            if file.endswith("/"):
                 continue
             try:
                 text = workspace.read(file)
@@ -90,7 +96,24 @@ def build_server(root):
                 if budget < 0:
                     truncated = True
                     break
-                if functions:
+                if functions and not file.lower().endswith((".py", ".pyi")):
+                    for number, line in enumerate(text.splitlines(), 1):
+                        hit = declaration.match(line)
+                        if not hit:
+                            if len(references) < 30 and query in line:
+                                index = line.index(query)
+                                references.append({"path": file, "line": number,
+                                                   "preview": line[max(0, index-60):index+180],
+                                                   "kind": "text match, definition unconfirmed"})
+                            continue
+                        if re.search(r"\b(?:let|const|var)\s+", hit[0]) and not (
+                                "=>" in line or re.search(r"=\s*(?:async\s+)?function\b", line)):
+                            continue
+                        matches.append({"path": file, "line": number, "name": query,
+                                        "preview": line[:240], "heuristic": True})
+                        if len(matches) == 30:
+                            break
+                elif functions:
                     tree = ast.parse(text)
                     for node in ast.walk(tree):
                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == query:
@@ -112,6 +135,9 @@ def build_server(root):
             if len(matches) == 30:
                 truncated = True
                 break
+        if functions and not matches and references:
+            return {"matches": references, "skipped": skipped,
+                    "truncated": truncated or len(references) == 30, "fallback": "literal"}
         return {"matches": matches, "skipped": skipped, "truncated": truncated}
 
     @local_tool
@@ -121,7 +147,7 @@ def build_server(root):
 
     @local_tool
     def find_function(function_name: str, path: str = "") -> Result:
-        """Locate Python definitions and methods. Pass function_name as the bare identifier, without parentheses."""
+        """Locate Python definitions and likely declarations elsewhere. Literal fallback matches may be usages. Pass function_name as the bare identifier, without parentheses."""
         if not function_name.isidentifier():
             return locate(workspace, function_name, path)
         return scan(function_name, path, True, True)
@@ -170,6 +196,17 @@ def build_server(root):
                 manifests[file] = [line.strip() for line in data.splitlines()
                                    if line.strip() and not line.lstrip().startswith(("#", "-"))]
         return {"manifests": manifests, "scan_truncated": truncated}
+
+    @mcp.tool()
+    async def index_workspace(ctx: Context) -> Result:
+        """Incrementally embed allowed local source files into PostgreSQL using local models."""
+        return await rag.index(workspace, ctx.report_progress)
+
+    @mcp.tool()
+    async def semantic_search(query: Annotated[str, Field(min_length=1, max_length=2000)],
+                              limit: Annotated[int, Field(ge=1, le=10)] = 5) -> Result:
+        """Retrieve local source by meaning and keywords from the existing index."""
+        return await rag.search(workspace, query, limit)
 
     @mcp.resource("codebase://tree", mime_type="application/json")
     def project_tree() -> str:

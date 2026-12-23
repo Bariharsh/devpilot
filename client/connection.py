@@ -24,7 +24,8 @@ async def transport(http, env, workspace=None):
         module = "servers.github_server.server"
         if workspace:
             module = "servers.codebase_server.server"
-            env = {"DEVPILOT_WORKSPACE": str(workspace)}
+            env = {"DEVPILOT_WORKSPACE": str(workspace),
+                   "DEVPILOT_RAG": os.getenv("DEVPILOT_RAG", "auto")}
         server = StdioServerParameters(command=sys.executable, cwd=ROOT,
             args=["-m", module], env=env)
         async with stdio_client(server) as streams:
