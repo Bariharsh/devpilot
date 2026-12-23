@@ -144,7 +144,7 @@ uv run cli.py --chat --thread-id vetra --trace
 3. Type `/exit`, rerun the same command and ask “Which repository were we discussing?”
 4. Type `/clear` to delete the current thread's local checkpoints. Other threads remain.
 
-The CLI opens one MCP session for the chat. [chat.py](client/chat.py) chooses
+The CLI keeps MCP sessions open during chat. [chat.py](client/chat.py) chooses
 a LangGraph checkpointer. Temporary chat uses InMemorySaver. Named threads
 use AsyncSqliteSaver in `.devpilot/chat.sqlite`. Provider names are part of
 the thread key, so `--provider ollama` and Groq have separate conversations.
@@ -397,7 +397,7 @@ uv run cli.py --workspace .. --prompt explain_project
 2. [connection.py](client/connection.py) starts `servers.codebase_server.server`
    over stdio from DevPilot's own directory. The workspace is passed once
    through the subprocess environment. Tool arguments cannot change it.
-3. [server.py](servers/codebase_server/server.py) registers ten tools, a static
+3. [server.py](servers/codebase_server/server.py) registers eleven tools, a static
    resource, a Python module resource template and an onboarding prompt.
 4. [agent.py](client/agent.py) handles shortcuts directly. For natural
    language questions LangChain gives the model the local tools' schemas.
@@ -515,7 +515,7 @@ Show recent commits
 The chat starts on local files. A rule-based router starts GitHub MCP on
 demand for GitHub commands and common requests about commits, issues and pull
 requests. Ambiguous follow-ups stay on the active server. Use `/github` or
-`/local` alone or before a question to override the route. Each turn uses
+`/local` alone or before a question to override the route. Ordinary turns use
 one server. Separate tool lists and conversation histories prevent a local
 file path from being interpreted as a GitHub tool argument from a previous
 turn. `/clear` clears both histories and the selected repository.
@@ -525,7 +525,7 @@ workspace chat command for private GitHub access and approved issue creation.
 The GitHub token goes only to the GitHub server. Local edits and issue creation
 keep their respective terminal approvals. The selected LLM provider is shared
 by both routes. Groq receives questions and any excerpts or results used by
-the model. Automatic routing is limited to interactive workspace chat.
+the model. Single-server switching is available in workspace chat.
 
 ## Automatic workspace retrieval
 
@@ -684,3 +684,111 @@ The answer checks cover nine direct configuration lookups, one missing fact and 
 They check expected values and exact lines or abstention. They do not estimate
 accuracy on arbitrary code explanations. The neural models increase CPU work
 on initial indexing and uncached queries.
+
+## Phase 11 · LangGraph supervisor
+
+Start in `devpilot/client`. Supply your local project directory and the actual
+GitHub owner and repository. The following examples use a public test repo.
+
+```bash
+uv run cli.py --workspace /path/to/project --chat --trace --provider groq --model auto
+```
+
+```text
+/servers
+/compare octocat/Hello-World
+/team octocat/Hello-World compare files, list recent commits and open issues
+Compare my local project with octocat/Hello-World and suggest improvements
+/team octocat/Hello-World compare files and create a GitHub issue
+```
+
+You can also run a single comparison without a chat or LLM key.
+
+```bash
+uv run cli.py --workspace /path/to/project --ask "/compare octocat/Hello-World" --trace
+```
+
+Use `/team OWNER/REPO TASK` for explicit coordination. In chat, `/repo OWNER/REPO`
+or a successful comparison sets the GitHub target for subsequent team requests.
+Use `/local` and `/github` to force individual routes.
+
+### How one request runs
+
+```mermaid
+flowchart TD
+    A[Question] --> B[Supervisor and typed plan]
+    B --> C[Local code]
+    B --> D[GitHub tree]
+    B --> E[Optional retrieval]
+    B --> F[Optional commits, issues and PRs]
+    C --> G[Verify comparisons]
+    D --> G
+    E --> G
+    F --> G
+    G --> H[Report and optional cited analysis]
+    H --> I[Finish]
+    H --> J[Requested issue draft]
+    J --> K[Terminal approval before posting]
+```
+
+1. [supervisor.py](client/supervisor.py) uses intent rules and a Pydantic plan.
+   LangGraph dispatches the selected workers concurrently. Each writes a
+   distinct field in the invocation's shared state. Local and GitHub chat
+   histories stay separate.
+2. Both MCP servers expose `file_manifest`. Local files are hashed with Git's
+   blob framing. GitHub supplies blob IDs from the default branch. Comparison
+   is byte-level, so line endings count. A basic comparison makes no model
+   requests and sends no local file contents to GitHub.
+3. The supervisor discovers tool names at runtime. If a manifest is unavailable,
+   it tries a directory listing and marks the comparison partial. If semantic
+   retrieval is unavailable, the retrieval worker tries keyword search.
+4. The verifier compares matching paths. Partial scans suppress missing-path
+   claims and issue creation. The local scan uses the workspace filters,
+   16 MiB total and 2,000 files. GitHub returns up to 2,000 regular files.
+   A GitHub path outside the local scan may be filtered, binary or oversized.
+   Activity workers show up to five items from the first page.
+5. Requests for analysis or suggestions sample up to two shared files and
+   three local hits. The model has no tools during synthesis. DevPilot checks
+   quoted evidence and derives source ranges. These checks cannot establish
+   feature completeness. Groq receives the selected excerpts when enabled.
+   With `--provider groq --model auto`, team analysis can fall back to local
+   Ollama llama3.2 if Groq is rate limited or a key is missing.
+6. Explicit requests to create an issue can prepare one aggregate draft for
+   observed differences. It includes paths and counts. Review them for private
+   information. With `--authenticated` the existing terminal confirmation is
+   required before posting. Without it the draft stays local. The supervisor
+   never automatically edits files, pushes commits or retries a write.
+
+### Discovering additional MCP servers
+
+Only use a trusted config. Each configured command runs on your computer with
+your user permissions. From `devpilot/client`, this sample starts another copy
+of DevPilot's GitHub server when you explicitly request it. Save the following
+JSON outside projects you index.
+
+```json
+{
+  "servers": {
+    "publicrepo": {
+      "command": "uv",
+      "args": ["run", "--directory", "..", "python", "-m", "servers.github_server.server"],
+      "tools": ["get_repository_details"]
+    }
+  }
+}
+```
+
+```bash
+uv run cli.py --workspace .. --chat --mcp-config ~/devpilot-servers.json
+```
+
+```text
+/servers
+/mcp publicrepo
+/mcp publicrepo get_repository_details {"owner":"octocat","repo":"Hello-World"}
+```
+
+The host discovers tool schemas on demand and checks JSON arguments against
+them. Only allowlist read tools you trust. These direct commands do not use
+DevPilot's built-in write approvals. Extra servers are available for explicit
+calls and are outside the supervisor's automatic plan.

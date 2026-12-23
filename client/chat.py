@@ -7,15 +7,15 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
 if __package__:
+    from . import supervisor
+    from .discovery import Discovery
     from .agent import ask
-    from .connection import collect, connect, discover
     from .orchestrator import choose
-    from .runtime import Runtime
 else:
+    import supervisor
+    from discovery import Discovery
     from agent import ask
-    from connection import collect, connect, discover
     from orchestrator import choose
-    from runtime import Runtime
 
 DATABASE = Path(__file__).resolve().parents[1] / ".devpilot" / "chat.sqlite"
 
@@ -31,7 +31,7 @@ async def memory(persistent):
         yield saver
 
 
-async def chat(session, tools, model, log, provider, thread_id, *, authenticated=False, issue_handler=None, github_env=None):
+async def chat(session, tools, model, log, provider, thread_id, *, authenticated=False, issue_handler=None, github_env=None, mcp_config=None):
     key = f"{provider}:{thread_id or 'temporary'}"
     local = session is not None and session.workspace is not None
     if local:
@@ -48,8 +48,12 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
     keys = {active: key}
     if local:
         keys["github"] = "github:" + key
-        print("Router · /github or /local to switch · /where to show the active server")
+        print("Router · /github /local /where · /team OWNER/REPO TASK · /servers")
     async with memory(bool(thread_id)) as saver, AsyncExitStack() as stack:
+        try:
+            discovery = Discovery(stack, mcp_config)
+        except (ValueError, OSError):
+            return "Invalid --mcp-config. Check the trusted JSON file and server names.", True
         db = saver.conn if thread_id and session is not None else None
         if db:
             await db.execute("CREATE TABLE IF NOT EXISTS active_repos (thread TEXT PRIMARY KEY, repo TEXT)")
@@ -59,18 +63,19 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
                     session.repo = rows[0][0]
 
         async def open_github():
-            log("→ initialize GitHub MCP")
-            remote, info = await stack.enter_async_context(connect(env=github_env or {"GITHUB_TOKEN": ""}))
-            client = Runtime(remote, log, session.stats)
-            remote_tools = await collect(remote.list_tools, "tools")
-            client.catalog = await discover(remote, info)
-            client.catalog["tools"] = [t.name for t in remote_tools]
+            client, remote_tools = await stack.enter_async_context(
+                supervisor.github_session(github_env, log, session.stats))
             if db:
                 saved = await db.execute_fetchall("SELECT repo FROM active_repos WHERE thread=?", (keys["github"],))
                 if saved:
                     client.repo = saved[0][0]
-            log(f"← {info.server_info.name} · {len(remote_tools)} tools")
             sessions["github"] = (client, remote_tools)
+
+        async def remember_repo(client):
+            if db and client.repo:
+                await db.execute("INSERT OR REPLACE INTO active_repos VALUES (?, ?)",
+                                 (keys["github"], client.repo))
+                await db.commit()
 
         async def approve_remote_issue(draft):
             try:
@@ -99,16 +104,42 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
                     await db.commit()
                 print("Conversation cleared.")
                 continue
+            if question == "/servers" or question.split()[0] == "/mcp":
+                try:
+                    print(await discovery.command(question, sessions))
+                except Exception as exc:
+                    print(f"Additional MCP server request failed ({type(exc).__name__}).")
+                continue
             if question == "/where":
                 print(f"Active MCP server: {active}")
                 continue
+            team = local and supervisor.requested(question)
             target, task = choose(question, active) if local else (active, question)
-            if target not in sessions:
+            if (team or target == "github") and "github" not in sessions:
                 try:
                     await open_github()
                 except Exception as exc:
                     print(f"GitHub MCP unavailable ({type(exc).__name__}). Local chat is still available.")
                     continue
+            if team:
+                remote = sessions["github"][0]
+                try:
+                    plan = supervisor.plan_for(question, remote.repo)
+                except ValueError as exc:
+                    print("Error>", exc)
+                    continue
+                session.reset_metrics()
+                remote.reset_metrics()
+                answer, failed = await supervisor.run_team(
+                    plan, session, remote, log, approve_remote_issue if issue_handler else None,
+                    provider=provider, model=model)
+                if not failed:
+                    remote.repo = plan.repo
+                    await remember_repo(remote)
+                session.report()
+                remote.report()
+                print("Error>" if failed else "DevPilot>", answer)
+                continue
             if target != active or not task:
                 print(f"Active MCP server: {target}")
             active = target
@@ -123,10 +154,8 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
                 checkpointer=saver, thread_id=keys[active],
                 issue_handler=approve_remote_issue if active == "github" and issue_handler else None,
             )
-            if db and active == "github" and current.repo:
-                await db.execute("INSERT OR REPLACE INTO active_repos VALUES (?, ?)",
-                                 (keys[active], current.repo))
-                await db.commit()
+            if active == "github" and current is not None:
+                await remember_repo(current)
             if current is not None:
                 current.report()
             print("Error>" if failed else "DevPilot>", answer)

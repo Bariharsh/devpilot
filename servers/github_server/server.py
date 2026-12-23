@@ -128,6 +128,23 @@ async def count_repository_files(owner: Owner, repo: Repo) -> dict[str, Any]:
             "file_count": sum(entry["type"] == "blob" for entry in tree["tree"])}
 
 
+@mcp.tool()
+async def file_manifest(owner: Owner, repo: Repo) -> dict[str, Any]:
+    """Return regular file paths and Git blob IDs from the default branch."""
+    tree = await github(repository_path(owner, repo) + "/git/trees/HEAD", recursive="1")
+    files = {}
+    partial = tree["truncated"]
+    for row in tree["tree"]:
+        if row["type"] != "blob" or row.get("mode") == "120000":
+            continue
+        if len(files) >= 2000:
+            partial = True
+            break
+        if row["path"].isprintable():
+            files[row["path"]] = row["sha"]
+    return {"files": files, "partial": partial, "tree_sha": tree["sha"]}
+
+
 def require_token():
     if not os.getenv("GITHUB_TOKEN"):
         raise ValueError("Set GITHUB_TOKEN and use --authenticated.")

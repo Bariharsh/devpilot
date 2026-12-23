@@ -1,5 +1,6 @@
 """Local project inspection over stdio. No project files are executed."""
 import ast
+import hashlib
 import json
 import os
 import re
@@ -55,6 +56,28 @@ def build_server(root):
     def get_project_structure(depth: Annotated[int, Field(ge=1, le=16)] = 4, page: Page = 1) -> Result:
         """Show a tree of local source paths up to depth, 100 entries per page."""
         return listing("", depth, page)
+
+    @local_tool
+    def file_manifest() -> Result:
+        """Compare eligible workspace files by path and Git blob ID without exposing contents."""
+        paths, partial = workspace.walk()
+        files = {}
+        remaining = 16 * 1024 * 1024
+        for path in paths:
+            if path.endswith("/"):
+                continue
+            try:
+                data = workspace.read(path).encode()
+            except ValueError:
+                partial = True
+                continue
+            remaining -= len(data)
+            if remaining < 0 or len(files) >= 2000:
+                partial = True
+                break
+            header = f"blob {len(data)}\0".encode()
+            files[path] = hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
+        return {"files": files, "partial": partial}
 
     @local_tool
     def read_file(path: str, start_line: Page = 1,
