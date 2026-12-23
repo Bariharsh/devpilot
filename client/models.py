@@ -1,5 +1,6 @@
 """Per-task inference policy. Never replay a graph or tool to change provider."""
 
+import asyncio
 import os
 import time
 
@@ -12,6 +13,11 @@ else:
     import groq_limits
 
 cooldowns = {}
+FALLBACK_SECONDS = 45
+
+
+class FallbackTimeout(ValueError):
+    """The automatic local model exhausted its time budget."""
 
 
 class BudgetExceeded(ValueError):
@@ -87,12 +93,20 @@ class Policy:
                 self.local = True
         if response is None:
             fallback = local_model(self.coding, schema, limit)
-            self.log(f"↳ Routing inference to local Ollama {fallback.model}")
-            response = (
-                await call(request.override(model=fallback))
-                if agent
-                else await fallback.ainvoke(request)
-            )
+            self.log(f"↳ Routing inference to local Ollama {fallback.model} "
+                     f"(timeout {FALLBACK_SECONDS}s)")
+            try:
+                async with asyncio.timeout(FALLBACK_SECONDS):
+                    response = (
+                        await call(request.override(model=fallback))
+                        if agent
+                        else await fallback.ainvoke(request)
+                    )
+            except TimeoutError as exc:
+                raise FallbackTimeout(
+                    f"Groq rate limited. Ollama {fallback.model} did not answer within "
+                    f"{FALLBACK_SECONDS}s. Retry later or select Ollama directly for a longer timeout."
+                ) from exc
         msg = (
             response.result[-1]
             if agent and getattr(response, "result", None)

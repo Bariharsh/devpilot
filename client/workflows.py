@@ -274,7 +274,7 @@ class Workflow:
                 validate(steps, self.tools, self.repo)
                 return steps
             except (ValidationError, ValueError) as exc:
-                if attempt or isinstance(exc, models.BudgetExceeded):
+                if attempt or isinstance(exc, (models.BudgetExceeded, models.FallbackTimeout)):
                     raise
                 request["correction"] = (
                     "Use the specified JSON structure."
@@ -434,7 +434,7 @@ class Workflow:
                 exc = exc.exceptions[0]
             answer = (
                 str(exc)
-                if type(exc) in (ValueError, models.BudgetExceeded)
+                if type(exc) in (ValueError, models.BudgetExceeded, models.FallbackTimeout)
                 else (
                     f"Workflow stopped ({type(exc).__name__}). Check the model, project and arguments."
                 )

@@ -224,6 +224,26 @@ class Workflows(IsolatedAsyncioTestCase):
             ask.await_args_list[1].kwargs["thread_id"],
         )
 
+    async def test_stalled_fallback(self):
+        from client.agent import ask
+        from langchain_groq import ChatGroq
+        from langchain_ollama import ChatOllama
+
+        async def stall(*args, **kwargs):
+            await asyncio.sleep(60)
+
+        with (
+            patch("client.agent.groq_key", return_value="test"),
+            patch.object(models, "FALLBACK_SECONDS", 0.05),
+            patch.object(ChatGroq, "_agenerate", side_effect=rejected("60")),
+            patch.object(ChatOllama, "_agenerate", side_effect=stall),
+        ):
+            answer, failed = await asyncio.wait_for(
+                ask(self.local, [], "Explain this project", "auto", Mock(), provider="groq"), 5
+            )
+        self.assertTrue(failed)
+        self.assertIn("Ollama llama3.2 did not answer", answer)
+
     async def test_fallback_on_agent_rate_limit(self):
         from client.agent import ask
         from langchain_groq import ChatGroq

@@ -23,6 +23,7 @@ class AutoRag:
         self.runtime = runtime
         self.interactive = interactive
         self.job = None
+        self.last_chunks = None
         self.dirty = False
 
     async def _refresh(self):
@@ -37,8 +38,10 @@ class AutoRag:
                     self.runtime.log(f"↳ Auto-index unavailable: {result.content[0].text}")
                     return result
                 info = result.structured_content
-                self.runtime.log(f"↳ Index ready: {info['chunks']} chunks, "
-                                 f"{info['updated']} updated, {info['removed']} removed")
+                if info["chunks"] != self.last_chunks or info["updated"] or info["removed"]:
+                    self.runtime.log(f"↳ Index ready: {info['chunks']} chunks, "
+                                     f"{info['updated']} updated, {info['removed']} removed")
+                self.last_chunks = info["chunks"]
                 if not self.dirty:
                     return result
         except Exception as exc:

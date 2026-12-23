@@ -338,6 +338,7 @@ async def ask(session, tools, question, model, log, *, provider="groq",
 
     @wrap_model_call
     async def finish_local_turn(request, handler):
+        state_messages = request.messages
         if lean_edit or sum(len(m.text) for m in request.messages) > 18000:
             request = request.override(messages=groq_limits.compact(request.messages))
         if retrieved and not count:
@@ -364,7 +365,19 @@ async def ask(session, tools, question, model, log, *, provider="groq",
                         "question": question, "results": results[::-1]}))])
             else:
                 request = request.override(tools=[])
-        return await routing.invoke(handler, request)
+        try:
+            return await routing.invoke(handler, request)
+        except models.FallbackTimeout as exc:
+            excerpts = []
+            for msg in reversed(state_messages):
+                if isinstance(msg, HumanMessage):
+                    break
+                if isinstance(msg, ToolMessage):
+                    excerpts.append(f"{msg.name}: {msg.text[:500]}")
+            if excerpts:
+                raise AgentError(f"{exc}\nPartial tool results (untrusted):\n"
+                                 + "\n".join(reversed(excerpts))) from exc
+            raise
 
     @wrap_model_call
     async def retry_groq(request, handler):
@@ -408,7 +421,7 @@ async def ask(session, tools, question, model, log, *, provider="groq",
         last = result["messages"][-1]
         if local and last.type == "ai" and (PSEUDO_CALL.search(last.text) or (not count and not retrieved)):
             return await grounded_answer(client, llm, question, log, policy=routing)
-    except (AgentError, MCPError, models.BudgetExceeded) as exc:
+    except (AgentError, MCPError, models.BudgetExceeded, models.FallbackTimeout) as exc:
         return str(exc), True
     except groq.AuthenticationError:
         return "Groq rejected GROQ_API_KEY. Check your key in devpilot/.env or the environment.", True
