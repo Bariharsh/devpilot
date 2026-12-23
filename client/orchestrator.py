@@ -3,7 +3,7 @@ import re
 
 LOCAL = {"/edits", "/rollback", "/impact", "/memory", "/remember", "/forget", "/rag", "/semantic", "/index", "/read", "/tree", "/ls", "/find",
          "/locate", "/deps", "/edit", "/search"}
-GITHUB = {"/repo", "/overview", "/metadata", "/review", "/brief", "/refresh"}
+GITHUB = {"/commits", "/repo", "/overview", "/metadata", "/review", "/brief", "/refresh"}
 SWITCH = re.compile(
     r"^(?:/|(?:please )?(?:use|switch to|connect to) (?:the )?)"
     r"(github|local)(?: mcp)?(?: server)?(?=$|[\s,:.!])", re.I)
@@ -31,3 +31,21 @@ def choose(text, active):
     if REMOTE_TASK.search(text):
         return "github", text
     return active, text
+
+
+def separate_tasks(text):
+    """Split explicit server switches while keeping comparisons together."""
+    if not SWITCH.match(text) or re.search(r"\b(compare|diff|against|versus|vs)\b", text, re.I):
+        return None
+    parts = re.split(r"\s+and\s+(?=(?:use|switch to) (?:the )?(?:github|local) mcp\b)",
+                     text, maxsplit=1, flags=re.I)
+    if len(parts) == 2 and SWITCH.match(parts[0])[1].lower() != SWITCH.match(parts[1])[1].lower():
+        return parts
+
+
+def needs_repository(task):
+    if task.split()[:1] in (["/repo"], ["/refresh"], ["/catalog"]):
+        return False
+    return bool(re.search(
+        r"\b(commits?|issues?|pull requests?|prs?|files?|branches|branch|repo|repository|"
+        r"overview|metadata|brief|review|history|contents|code)\b", task, re.I))

@@ -143,8 +143,8 @@ async def route(runtime, question):
         return f"Active repository: {runtime.repo}", False
     if text.startswith("/repo "):
         return "Use /repo OWNER/REPO.", True
-    if text.startswith("/") and text.split()[0] not in {"/review", "/onboard", "/metadata", "/brief", "/overview"}:
-        return "Commands: /repo /overview /metadata /brief /onboard /review NUMBER /catalog /refresh /clear /exit", False
+    if text.startswith("/") and text.split()[0] not in {"/commits", "/review", "/onboard", "/metadata", "/brief", "/overview"}:
+        return "Commands: /repo /commits /overview /metadata /brief /onboard /review NUMBER /catalog /refresh /clear /exit", False
     name = mentioned_repo(text)
     if name:
         runtime.repo = name
@@ -152,7 +152,13 @@ async def route(runtime, question):
     count = re.fullmatch(rf"how many files (?:are (?:there )?in {target}|does {target} (?:have|contain))\??", text, re.I)
     overview = re.fullmatch(rf"(?:/overview|(?:show (?:me )?)?(?:an? )?(?:repository )?overview)(?: (?:of )?{target})?[?]?", text, re.I)
     brief = re.fullmatch(rf"(?:/brief|(?:give me a )?(?:repository )?brief)(?: (?:on |for )?{target})?", text, re.I)
-    if not (overview or text == "/metadata" or brief or count):
+    latest = re.fullmatch(
+        rf"(?:(?:give me|show me|show|get) )?(?:the )?(?:latest|last|most recent) commit"
+        rf"(?: (?:in |for |of |on |from )?{target})?[?]?", text, re.I)
+    commits = latest or re.fullmatch(
+        rf"(?:/commits|(?:(?:show(?: me)?|list|get) )?(?:(?:the )?(?:recent|latest) )?commits)"
+        rf"(?: (?:in |for |of |on )?{target})?[?]?", text, re.I)
+    if not (commits or overview or text == "/metadata" or brief or count):
         return None
     # Explicit repository targets take precedence even for names like owner/project.js.
     explicit = re.search(rf" ({REPO})[?]?$", text)
@@ -174,6 +180,15 @@ async def route(runtime, question):
         data, failed = await runtime.overview()
         return json.dumps(data, indent=2, ensure_ascii=False), failed
     args = {"owner": owner, "repo": repo}
+    if commits:
+        result = await runtime.call_tool("get_commit_history", args)
+        if result.is_error:
+            return result.content[0].text, True
+        rows = result.structured_content["commits"]
+        if latest:
+            rows = rows[:1]
+        lines = [f"{row['sha'][:7]} {row['title']}" for row in rows]
+        return runtime.repo + "\n" + ("\n".join(lines) or "No commits found."), False
     if not count:
         args["interactive"] = not runtime.background and sys.stdin.isatty()
     result = await runtime.call_tool("count_repository_files" if count else "repository_brief", args)

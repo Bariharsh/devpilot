@@ -11,13 +11,15 @@ if __package__:
     from .jobs import Jobs
     from .discovery import Discovery
     from .agent import ask
-    from .orchestrator import choose
+    from .runtime import mentioned_repo, valid_repo
+    from .orchestrator import choose, needs_repository, separate_tasks
 else:
     import supervisor, workflows
     from jobs import Jobs
     from discovery import Discovery
     from agent import ask
-    from orchestrator import choose
+    from runtime import mentioned_repo, valid_repo
+    from orchestrator import choose, needs_repository, separate_tasks
 
 DATABASE = Path(__file__).resolve().parents[1] / ".devpilot" / "chat.sqlite"
 
@@ -70,14 +72,10 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
         async def open_github():
             client, remote_tools = await stack.enter_async_context(
                 supervisor.github_session(github_env, log, session.stats))
-            if db:
-                saved = await db.execute_fetchall("SELECT repo FROM active_repos WHERE thread=?", (keys["github"],))
-                if saved:
-                    client.repo = saved[0][0]
             sessions["github"] = (client, remote_tools)
 
         async def remember_repo(client):
-            if db and client.repo:
+            if db and not local and client.repo:
                 await db.execute("INSERT OR REPLACE INTO active_repos VALUES (?, ?)",
                                  (keys["github"], client.repo))
                 await db.commit()
@@ -88,9 +86,13 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
             finally:
                 sessions["github"][0].cache.clear()
 
+        pending = None
         while True:
             try:
-                question = (await asyncio.to_thread(input, "You> ")).strip() if local or jobs.tasks else input("You> ").strip()
+                question = pending or ((await asyncio.to_thread(input, "You> ")).strip() if local or jobs.tasks else input("You> ").strip())
+                pending = None
+                if local and (parts := separate_tasks(question)):
+                    question, pending = parts
             except EOFError:
                 break
             if question in {"/exit", "/quit"}:
@@ -150,6 +152,20 @@ async def chat(session, tools, model, log, provider, thread_id, *, authenticated
                 except Exception as exc:
                     print(f"GitHub MCP unavailable ({type(exc).__name__}). Local chat is still available.")
                     continue
+            if team or target == "github":
+                github = sessions["github"][0]
+                if (github and not github.repo and (team or needs_repository(task))
+                        and not mentioned_repo(question if team else task)):
+                    try:
+                        choice = (await asyncio.to_thread(
+                            input, "Missing GitHub owner and repository. Enter OWNER/REPO (blank skips GitHub)> "
+                        )).strip()
+                    except EOFError:
+                        choice = ""
+                    if not valid_repo(choice):
+                        print("GitHub skipped. Use /repo OWNER/REPO to select a repository.")
+                        continue
+                    github.repo = choice
             if team:
                 remote = sessions["github"][0]
                 try:

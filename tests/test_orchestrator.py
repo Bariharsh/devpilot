@@ -12,6 +12,34 @@ from client.orchestrator import choose
 
 
 class RoutingTests(IsolatedAsyncioTestCase):
+    async def test_workspace_commits(self):
+        from client.runtime import Runtime, route
+        from unittest.mock import AsyncMock
+        remote = AsyncMock()
+        remote.call_tool.return_value.is_error = False
+        remote.call_tool.return_value.structured_content = {"commits": [{"sha": "12345678", "title": "Demo"}]}
+        client = Runtime(remote, lambda _: None)
+        client.repo = "user/demo-2.O"
+        self.assertEqual(choose("/commits", "local")[0], "github")
+        self.assertEqual(await route(client, "/commits"), ("user/demo-2.O\n1234567 Demo", False))
+        await route(client, "show recent commits in other/repo")
+        self.assertEqual(client.repo, "other/repo")
+
+    async def test_mixed_request_prompts_before_github(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        question = ("use github mcp and give me the latest commit and "
+                    "use the local mcp and give me the issue in navbar")
+        turns = []
+        async def capture(runtime, tools, task, *args, **kwargs):
+            turns.append((runtime.repo, runtime.workspace, task))
+            return "ok", False
+        with patch("builtins.input", side_effect=[question, "user/project", "/exit"]) as prompt, \
+                patch("client.chat.ask", side_effect=capture), patch("builtins.print"):
+            await run(workspace=root, interactive=True, auto_rag=False)
+        self.assertIn("OWNER/REPO", prompt.call_args_list[1].args[0])
+        self.assertEqual(turns, [("user/project", None, "give me the latest commit"),
+                                 (None, root, "give me the issue in navbar")])
+
     def test_routing(self):
         for text, expected in [
             ("use GitHub MCP", ("github", "")),
