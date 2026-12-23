@@ -505,14 +505,14 @@ uv run python -m client.cli --workspace . --provider ollama --chat --trace
 
 - **/index** calls the index_workspace MCP tool. It fingerprints allowed files,
   splits Python at definitions and decorators, and uses short line windows for
-  long blocks, other languages and incomplete Python. Ollama embeds normalized
+  long blocks, other languages and incomplete Python. In basic mode Ollama embeds normalized
   text as 384 numbers. PostgreSQL stores vectors, searchable terms, file paths,
   symbols, hashes and line ranges. Rerun after edits to replace changed chunks
   and remove deleted files in one transaction.
 - **/semantic** calls semantic_search. PostgreSQL ranks chunks by pgvector
   cosine distance and English full-text relevance. Reciprocal rank fusion adds
   the two rank contributions. DevPilot rereads the files and skips stale hits.
-- **/rag** runs the same retrieval, then sends up to five excerpts and the
+- **/rag** runs the same retrieval, then can send up to five excerpts and the
   question to the selected model for a single answer outside chat memory.
   Review the retrieved line ranges to verify model claims. Ordinary chat
   remains available without an index.
@@ -520,7 +520,7 @@ uv run python -m client.cli --workspace . --provider ollama --chat --trace
 Index data persists under the DevPilot .devpilot directory after Ctrl+C.
 Treat it as sensitive. Workspace filters skip hidden files and common sensitive
 names but do not parse .gitignore or detect secrets inside source. Selecting
-Groq sends retrieved excerpts to Groq. Embeddings always use local Ollama.
+Groq sends retrieved excerpts to Groq. Embeddings stay local in both modes.
 
 Use smaller directories for large projects. Limits include 256 KiB per file,
 16 MiB of scanned text and 4,000 changed chunks per run. Long lines and
@@ -556,3 +556,62 @@ memory caches. Separate CLI invocations start fresh processes.
 The retrieval evaluator reports first and repeated query times excluding answer
 generation. The cosine cutoff of 0.25 for hits without keyword evidence is a
 heuristic. Review citations, especially for questions outside the project.
+
+### Local code models, reranking and citation checks
+
+In the DevPilot directory, install the CPU dependencies and pinned model weights.
+
+```bash
+uv sync --locked
+uv run python scripts/install_models.py
+uv run scripts/postgres.py
+```
+
+In a second terminal, start a new session and run the index command once per project.
+
+```bash
+uv run python -m client.cli --workspace . --chat --trace
+```
+
+```text
+/index
+/semantic Where is the DB connection opened?
+/rag How does the client load conversation memory?
+```
+
+With both models installed, DevPilot uses local quantized ONNX inference.
+[Jina v2 base code](https://huggingface.co/jinaai/jina-embeddings-v2-base-code)
+maps code and questions to 768-dimensional vectors in a separate PostgreSQL
+schema. The original MiniLM index is preserved. Set `DEVPILOT_RAG=basic`
+before the CLI command to use the original 384-dimensional Ollama model
+and skip neural reranking. This mode is also used without the downloaded files.
+Index each mode separately. No model weights are committed.
+
+1. A small vocabulary expands abbreviations such as DB and PR while keeping
+   identifiers intact. This rewrite does not resolve conversational references.
+2. Hybrid search supplies up to twelve verified candidates to the
+   [TinyBERT cross-encoder](https://huggingface.co/Xenova/ms-marco-TinyBERT-L-2-v2).
+   It scores question and code together. Its rank is blended with hybrid rank.
+   A third 128-entry LRU cache reuses scores for unchanged candidates.
+3. Excerpts include up to four neighboring lines per side and up to two related
+   simple imports from the first 100 lines. Bounds keep prompts small.
+4. For simple questions about an unambiguous uppercase constant, the CLI can
+   return the literal assignment directly. Otherwise the model supplies claims
+   and quotes. DevPilot checks the excerpt number, exact quote, shared terms,
+   numeric values and setting relevance, then computes line references locally.
+   Unsupported claims are dropped. These checks cannot prove logical entailment.
+   With Groq, expanded excerpts and imports may be sent to the provider.
+
+Run both evaluations from DevPilot. The first needs a current DevPilot index.
+The second tests answers against a fixed configuration excerpt with local
+Ollama llama3.2, independently of retrieval.
+
+```bash
+uv run python -m scripts.evaluate_rag
+uv run python -m scripts.evaluate_answers
+```
+
+The answer checks cover nine direct configuration lookups, one missing fact and two function questions.
+They check expected values and exact lines or abstention. They do not estimate
+accuracy on arbitrary code explanations. The neural models increase CPU work
+on initial indexing and uncached queries.

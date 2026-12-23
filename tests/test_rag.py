@@ -42,11 +42,11 @@ class RetrievalTests(IsolatedAsyncioTestCase):
         self.assertTrue((await grounded_answer(*args, semantic=True))[1])
         llm.ainvoke.assert_not_called()
         result.structured_content["matches"].append(
-            dict(path="app.py", line=3, end_line=6, text="pass"))
-        llm.ainvoke.return_value = SimpleNamespace(text="Example", usage_metadata={})
+            dict(path="app.py", line=3, end_line=6, text="color = 42"))
+        llm.ainvoke.return_value = SimpleNamespace(text='{"claims":[{"answer":"Color is 42","source":1,"quote":"color = 42"}]}', usage_metadata={})
         answer, failed = await grounded_answer(*args, semantic=True)
         self.assertFalse(failed)
-        self.assertIn("app.py:3-6", answer)
+        self.assertIn("app.py:3-3", answer)
         client.call_tool.assert_awaited_with("semantic_search", {"query": "what?"})
 
     def test_cache_eviction(self):
@@ -75,13 +75,13 @@ class RetrievalTests(IsolatedAsyncioTestCase):
             self.assertEqual((await rag.index(workspace, progress))["files"], 1)
             self.assertEqual((await rag.index(workspace, progress))["embedded"], 0)
             self.assertEqual((await rag.search(workspace, "hello"))["matches"][0]["path"], "app.py")
-            with patch.object(rag, "embed", side_effect=AssertionError("unexpected embedding")):
+            with patch.object(rag, "encode", side_effect=AssertionError("unexpected embedding")):
                 repeat = await rag.search(workspace, "hello")
                 self.assertTrue(repeat["cache_hit"])
             source.write_text("def greet(): return 'hi'")
             self.assertFalse((await rag.search(workspace, "hello"))["matches"])
             self.assertEqual((await rag.index(workspace, progress))["updated"], 1)
-            with patch.object(rag, "embed", side_effect=AssertionError("query vector lost")):
+            with patch.object(rag, "encode", side_effect=AssertionError("query vector lost")):
                 refreshed = await rag.search(workspace, "hello")
                 self.assertFalse(refreshed["cache_hit"])
                 self.assertNotIn("hello", str(refreshed["matches"]))

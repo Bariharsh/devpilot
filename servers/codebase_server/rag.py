@@ -1,5 +1,7 @@
 """Local code retrieval. Store vectors and keyword lexemes, reread source for citations."""
 import ast
+import asyncio
+import os
 import hashlib
 import json
 import re
@@ -11,8 +13,13 @@ import httpx
 import psycopg
 from mcp.server.mcpserver.exceptions import ToolError
 
+from . import neural
+from .context import definitions, expand, rewrite
+
 URI_FILE = Path(__file__).resolve().parents[2] / ".devpilot" / "postgres.uri"
-MODEL = "all-minilm"
+ADVANCED = (os.getenv("DEVPILOT_RAG", "auto") != "basic"
+            and neural.installed("code") and neural.installed("rank"))
+MODEL = "jina-embeddings-v2-base-code" if ADVANCED else "all-minilm"
 VERSION = MODEL + ":chunks-v1"
 BATCH = 16
 MAX_CHUNKS = 4000
@@ -67,14 +74,25 @@ async def embed(client, inputs):
         raise ToolError("Embedding failed. Check Ollama and run ollama pull all-minilm.") from exc
 
 
+async def encode(client, inputs):
+    if not ADVANCED:
+        return await embed(client, inputs)
+    vectors = await asyncio.to_thread(neural.infer, "code", inputs)
+    return [json.dumps(v, allow_nan=False) for v in vectors]
+
+
 @contextmanager
 def database():
     try:
         with psycopg.connect(URI_FILE.read_text().strip(), connect_timeout=4) as db:
             db.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            db.execute("""CREATE TABLE IF NOT EXISTS code_chunks (
+            if ADVANCED:
+                db.execute("CREATE SCHEMA IF NOT EXISTS jina_v2")
+                db.execute("SET LOCAL search_path TO jina_v2, public")
+            dimensions = 768 if ADVANCED else 384
+            db.execute(f"""CREATE TABLE IF NOT EXISTS code_chunks (
                 workspace text, path text, fingerprint text NOT NULL, first_line integer,
-                last_line integer, symbol text, terms tsvector, embedding vector(384),
+                last_line integer, symbol text, terms tsvector, embedding vector({dimensions}),
                 PRIMARY KEY (workspace, path, first_line))""")
             db.execute("""CREATE TABLE IF NOT EXISTS code_revisions (
                 workspace text PRIMARY KEY, revision bigint NOT NULL)""")
@@ -127,7 +145,7 @@ async def index(workspace, progress):
         async with httpx.AsyncClient(base_url="http://127.0.0.1:11434", trust_env=False, timeout=180) as client:
             for i in range(0, len(rows), BATCH):
                 batch = rows[i:i+BATCH]
-                vectors = await embed(client, [r[-1] for r in batch])
+                vectors = await encode(client, [r[-1] for r in batch])
                 with db.cursor() as cursor:
                     cursor.executemany("""INSERT INTO code_chunks VALUES
                         (%s,%s,%s,%s,%s,%s,to_tsvector('english',%s),%s::vector)""",
@@ -149,6 +167,7 @@ async def index(workspace, progress):
 # Only vectors and ranked metadata live in memory. Source is always revalidated.
 _vectors = OrderedDict()
 _rankings = OrderedDict()
+_scores = OrderedDict()
 
 
 def remember(cache, key, value):
@@ -198,7 +217,8 @@ async def search(workspace, query, limit=5):
     if not query:
         raise ToolError("Enter a search question.")
     key = digest(str(workspace.root))
-    query_id = (key, VERSION, digest(query))
+    expanded = rewrite(query)
+    query_id = (key, VERSION, digest(expanded))
     with database() as db:
         revision = db.execute("SELECT revision FROM code_revisions WHERE workspace=%s",
                               (key,)).fetchone()
@@ -218,9 +238,9 @@ async def search(workspace, query, limit=5):
             else:
                 async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
                                              trust_env=False, timeout=90) as client:
-                    vector, = await embed(client, [query])
+                    vector, = await encode(client, [expanded])
                 remember(_vectors, query_id, vector)
-            rows = candidates(db, key, vector, query, count)
+            rows = candidates(db, key, vector, expanded, count)
             remember(_rankings, cache_key, rows)
     matches, stale, verified = [], set(), {}
     for path, fingerprint, start, end, symbol, similarity, keyword_rank in rows:
@@ -239,6 +259,27 @@ async def search(workspace, query, limit=5):
         matches.append({"path": path, "line": start, "end_line": end, "symbol": symbol,
                         "cosine": round(similarity, 4),
                         "text": "\n".join(verified[path][start-1:end])[:1000]})
-        if len(matches) == limit:
+        if len(matches) == (max(limit, 12) if ADVANCED else limit):
             break
-    return {"matches": matches, "stale_files_skipped": len(stale), "cache_hit": cached}
+    if ADVANCED and matches:
+        identities = tuple((m["path"], m["line"]) for m in matches)
+        score_key = (cache_key, digest(query), identities)
+        if score_key not in _scores:
+            pairs = [(query, f"{m['path']} {m['symbol']}\n{m['text']}") for m in matches]
+            scores = await asyncio.to_thread(neural.infer, "rank", pairs)
+            remember(_scores, score_key, scores)
+        _scores.move_to_end(score_key)
+        scores = _scores[score_key]
+        # Fuse cross-encoder rank with hybrid rank to retain identifier matches.
+        order = sorted(range(len(matches)), key=scores.__getitem__, reverse=True)
+        ranks = {i: rank for rank, i in enumerate(order)}
+        order.sort(key=lambda i: 1/(5+i) + 0.75/(5+ranks[i]), reverse=True)
+        matches = [{**matches[i], "rerank_logit": round(scores[i], 3)} for i in order[:limit]]
+    for definition in reversed(definitions(query, verified)):
+        if not any(m["path"] == definition["path"] and m["line"] <= definition["line"] <= m["end_line"]
+                   for m in matches):
+            matches.insert(0, definition)
+    matches = matches[:limit]
+    return {"matches": [expand(m, verified[m["path"]]) for m in matches],
+            "stale_files_skipped": len(stale), "cache_hit": cached, "model": MODEL,
+            "reranker": "TinyBERT" if ADVANCED else None, "query_used": expanded}

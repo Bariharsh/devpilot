@@ -173,7 +173,7 @@ def build_server(root):
 
     @mcp.tool()
     async def index_workspace(ctx: Context) -> Result:
-        """Incrementally embed allowed local source files with Ollama into PostgreSQL."""
+        """Incrementally embed allowed local source files into PostgreSQL using local models."""
         return await rag.index(workspace, ctx.report_progress)
 
     @mcp.tool()
