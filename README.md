@@ -459,6 +459,20 @@ The workspace boundary and excluded files still apply.
   When it prints a simulated tool call or skips tool use, the client can run
   locate_code and request an answer grounded in real excerpts.
 
+### Groq usage during edits
+
+A single edit can make several model requests. Each may include tool schemas,
+conversation history and previous file reads. For common edit instructions such
+as "Change the label in src/pages/index.astro", DevPilot sends a smaller tool
+list, up to two short earlier exchanges and bounded tool results to Groq.
+Use a path and a specific change to reduce searches.
+
+On HTTP 429 the agent retries only the rejected inference once if Groq provides
+a Retry-After of at most 15 seconds. Longer waits are reported to the terminal.
+If there is no delay header, consult [Groq rate limits](https://console.groq.com/docs/rate-limits).
+For exact edits use the command below without consuming model tokens. To use a
+local model instead, restart your workspace chat with `--provider ollama`.
+
 ### Edit files with an approval preview
 
 Ask for a change in chat, or use a direct JSON draft to bypass the model:
