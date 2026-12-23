@@ -9,7 +9,7 @@ import httpx
 from dotenv import dotenv_values
 from langchain_groq import ChatGroq
 from langchain.agents import create_agent
-from langchain.agents.middleware import after_model, before_model
+from langchain.agents.middleware import after_model, before_model, wrap_model_call
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
 from langchain_core.tools import StructuredTool
 from langchain_ollama import ChatOllama
@@ -30,6 +30,10 @@ LOCAL_TOOLS = {"read_file", "list_directory", "search_code", "get_project_struct
                "find_function", "get_dependencies", "locate_code", "edit_file"}
 LOCAL_SYSTEM = (
     "You are DevPilot, a local project assistant. Use real tool calls, never simulate results. "
+    "For a project overview call get_project_structure first. Read only exact paths "
+    "from that listing, prioritizing README, the package manifest and main entry page. "
+    "You have four tool calls. If a read fails, use a listed alternative or summarize "
+    "the evidence already available. Never invent file contents. "
     "Use locate_code for concept questions. You have no GitHub API or shell. "
     "For requested changes read the relevant file first, then call edit_file alone, "
     "using one exact old_text match and new_text. For new files set create=true. "
@@ -85,6 +89,12 @@ def mcp_tool(session, tool, log, correction, issue_handler=None):
         if data is None:
             data = [part.text for part in result.content if part.type == "text"]
         if result.is_error:
+            if (isinstance(session, Runtime) and session.workspace is not None
+                    and tool.name in {"read_file", "list_directory"}):
+                return json.dumps({"unavailable": arguments.get("path", ""),
+                                   "error": data,
+                                   "guidance": "Do not retry this path. Use an exact listed path or "
+                                               "answer from successful reads, noting any gaps."})
             raise AgentError(f"{tool.name} failed: {json.dumps(data)}")
         if not isinstance(session, Runtime):
             log(f"← {tool.name} succeeded")
@@ -287,6 +297,12 @@ async def ask(session, tools, question, model, log, *, provider="groq",
             if remove:
                 return {"messages": remove}
 
+    @wrap_model_call
+    async def finish_local_turn(request, handler):
+        if count >= MAX_CALLS:
+            request = request.override(tools=[])
+        return await handler(request)
+
     @after_model
     async def check_calls(state, runtime):
         # Check the entire batch before LangChain dispatches any parallel calls.
@@ -306,7 +322,10 @@ async def ask(session, tools, question, model, log, *, provider="groq",
     try:
         if rag_question:
             return await grounded_answer(client, llm, question, log, semantic=True)
-        agent = create_agent(llm, functions, system_prompt=prompt, middleware=[trace_model, check_calls],
+        middleware = [trace_model, check_calls]
+        if local:
+            middleware.append(finish_local_turn)
+        agent = create_agent(llm, functions, system_prompt=prompt, middleware=middleware,
                              checkpointer=checkpointer)
         config = {"configurable": {"thread_id": thread_id}} if checkpointer is not None else None
         result = await agent.ainvoke({"messages": [{"role": "user", "content": question}]}, config=config)

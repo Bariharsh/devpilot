@@ -94,7 +94,10 @@ class Runtime:
     async def _call(self, name, args):
         self.calls += 1
         start = monotonic()
-        self.log(f"→ tools/call {name}")
+        path = ""
+        if self.workspace and name in {"read_file", "list_directory"}:
+            path = " " + json.dumps(args.get("path", ""))
+        self.log(f"→ tools/call {name}{path}")
         result = await self.session.call_tool(name, args, progress_callback=progress)
         self.log(f"← {name} {'failed' if result.is_error else 'succeeded'} ({monotonic()-start:.3f}s)")
         return result

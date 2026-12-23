@@ -162,3 +162,26 @@ class CodebaseTests(IsolatedAsyncioTestCase):
         self.assertIs(args["create"], False)
         self.assertEqual(args["new_text"], "true")
         self.assertIsNotNone(prepare({"create": "yes"}, schema)[1])
+
+    async def test_portfolio_overview_recovers_from_missing_file(self):
+        from langchain_core.messages import AIMessage
+        from langchain_core.outputs import ChatGeneration, ChatResult
+        from langchain_groq import ChatGroq
+
+        (self.root / "README.md").write_text("Portfolio")
+        (self.root / "src/index.astro").write_text("<h1>My projects</h1>")
+        calls = [("get_project_structure", {}), ("read_file", {"path": "README.md"}),
+                 ("read_file", {"path": "src/index.js"}), ("read_file", {"path": "src/index.astro"})]
+        messages = [AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": str(i)}])
+                    for i, (name, args) in enumerate(calls)]
+        messages.append(AIMessage(content="An Astro portfolio."))
+        responses = [ChatResult(generations=[ChatGeneration(message=m)]) for m in messages]
+        with patch("client.agent.groq_key", return_value="test"), patch.object(
+                ChatGroq, "_agenerate", side_effect=responses) as model:
+            result, failed = await run(workspace=self.root, provider="groq",
+                                       question="Can you tell me what the project is about?")
+        self.assertFalse(failed, result)
+        self.assertIn("src/index.astro", model.await_args_list[1].args[0][-1].content)
+        self.assertIn("unavailable", model.await_args_list[3].args[0][-1].content)
+        self.assertIn("My projects", model.await_args.args[0][-1].content)
+        self.assertFalse(model.await_args.kwargs.get("tools"))

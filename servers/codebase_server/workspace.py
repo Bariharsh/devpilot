@@ -12,7 +12,7 @@ SKIP = {"venv", "node_modules", "__pycache__", "vendor", "dist", "build", "targe
 SENSITIVE = ("secret", "credential", "password", "private_key", "id_rsa", "id_ed25519", "token", ".env")
 EXTENSIONS = set(
     "py pyi js jsx ts tsx mjs cjs go rs java c cpp h hpp cs rb php swift kt sh html css scss "
-    "sql md rst txt toml yaml yml json vue svelte ipynb dart gradle kts scala lua r pl ex exs "
+    "sql md rst txt toml yaml yml json astro vue svelte ipynb dart gradle kts scala lua r pl ex exs "
     "csproj xml svg htm sass less graphql proto ini cfg conf properties bash zsh bat ps1 m mdx "
     "tex tf hcl sol zig cxx cc".split()
 )
