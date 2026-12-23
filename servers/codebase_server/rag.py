@@ -3,6 +3,7 @@ import ast
 import hashlib
 import json
 import re
+from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -75,6 +76,8 @@ def database():
                 workspace text, path text, fingerprint text NOT NULL, first_line integer,
                 last_line integer, symbol text, terms tsvector, embedding vector(384),
                 PRIMARY KEY (workspace, path, first_line))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS code_revisions (
+                workspace text PRIMARY KEY, revision bigint NOT NULL)""")
             yield db
     except (OSError, psycopg.Error) as exc:
         raise ToolError("Local database unavailable. From devpilot run uv run scripts/postgres.py.") from exc
@@ -131,46 +134,111 @@ async def index(workspace, progress):
                         [(*r[:-1], keywords(r[-1]), v) for r, v in zip(batch, vectors)])
                 await progress(i+len(batch), len(rows), "Embedded chunks")
         total = db.execute("SELECT count(*) FROM code_chunks WHERE workspace=%s", (key,)).fetchone()[0]
+        # Build after bulk loading. PostgreSQL maintains both indexes on subsequent updates.
+        db.execute("""CREATE INDEX IF NOT EXISTS code_cosine_hnsw ON code_chunks
+                      USING hnsw (embedding vector_cosine_ops) WITH (m=16, ef_construction=128)""")
+        db.execute("CREATE INDEX IF NOT EXISTS code_terms_gin ON code_chunks USING gin (terms)")
+        if changed or deleted:
+            db.execute("""INSERT INTO code_revisions VALUES (%s, txid_current())
+                          ON CONFLICT (workspace) DO UPDATE SET revision=excluded.revision""", (key,))
     await progress(1, 1, "Index committed")
     return {"files": len(files), "updated": len(changed), "removed": len(deleted),
             "skipped": skipped, "embedded": len(rows), "chunks": total, "model": MODEL}
 
 
+# Only vectors and ranked metadata live in memory. Source is always revalidated.
+_vectors = OrderedDict()
+_rankings = OrderedDict()
+
+
+def remember(cache, key, value):
+    cache[key] = value
+    cache.move_to_end(key)
+    if len(cache) > 128:
+        cache.popitem(last=False)
+    return value
+
+
+def candidates(db, key, vector, query, count):
+    # Keep the bare distance operator in ORDER BY so pgvector can use HNSW.
+    db.execute("SET LOCAL hnsw.ef_search = 160")
+    args = (vector, key, vector)
+    sql = """SELECT path,first_line,embedding <=> %s::vector AS distance
+             FROM code_chunks WHERE workspace=%s ORDER BY (embedding <=> %s::vector)"""
+    nearest = db.execute(sql + " LIMIT 64", args).fetchall()
+    if len(nearest) < min(count, 64):
+        # pgvector filters by workspace after ANN traversal. Recover missing neighbors.
+        nearest = db.execute(sql + " + 0 LIMIT 64", args).fetchall()
+    paths = [row[0] for row in nearest]
+    lines = [row[1] for row in nearest]
+    terms = " | ".join(keywords(query).split()[:40])
+    return db.execute("""WITH semantic AS (
+        SELECT * FROM unnest(%s::text[],%s::int[]) WITH ORDINALITY AS n(path,first_line,pos)
+    ), lexical AS (
+        SELECT path,first_line,rank() OVER (ORDER BY relevance DESC) AS pos FROM (
+            SELECT path,first_line,ts_rank(terms,q) AS relevance
+            FROM code_chunks, to_tsquery('english',%s) q
+            WHERE workspace=%s AND terms @@ q
+            ORDER BY relevance DESC,path,first_line LIMIT 64
+        ) hits
+    ), fused AS (
+        SELECT path,first_line,lexical.pos AS keyword_rank,
+               coalesce(1.0/(20+semantic.pos),0)+coalesce(1.0/(20+lexical.pos),0) AS score
+        FROM semantic FULL JOIN lexical USING(path,first_line)
+    )
+    SELECT path,fingerprint,first_line,last_line,symbol,1-(embedding <=> %s::vector) AS similarity,
+           keyword_rank
+    FROM fused JOIN code_chunks USING(path,first_line)
+    WHERE workspace=%s ORDER BY score DESC,similarity DESC,path,first_line LIMIT 40""",
+    (paths, lines, terms, key, vector, key)).fetchall()
+
+
 async def search(workspace, query, limit=5):
-    if not query.strip():
+    query = query.strip()
+    if not query:
         raise ToolError("Enter a search question.")
     key = digest(str(workspace.root))
+    query_id = (key, VERSION, digest(query))
     with database() as db:
-        if not db.execute("SELECT 1 FROM code_chunks WHERE workspace=%s LIMIT 1", (key,)).fetchone():
-            raise ToolError("No index for this workspace. Run /index first.")
-        async with httpx.AsyncClient(base_url="http://127.0.0.1:11434", trust_env=False, timeout=90) as client:
-            vector, = await embed(client, [query])
-        # Rank lexical and cosine scores separately, then fuse their ranks.
-        rows = db.execute("""WITH scores AS (
-            SELECT path,fingerprint,first_line,last_line,symbol,
-                   embedding <=> %s::vector AS distance,
-                   ts_rank(terms, to_tsquery('english', %s)) AS lexical
-            FROM code_chunks WHERE workspace=%s
-        ), ranked AS (
-            SELECT *, 1.0/(20+rank() OVER (ORDER BY distance)) +
-                CASE WHEN lexical > 0 THEN 1.0/(20+rank() OVER (ORDER BY lexical DESC)) ELSE 0 END AS score
-            FROM scores)
-            SELECT path,fingerprint,first_line,last_line,symbol,1-distance FROM ranked
-            ORDER BY score DESC,distance,path,first_line LIMIT 40""",
-            (vector, " | ".join(keywords(query).split()[:40]), key)).fetchall()
-    matches, stale = [], set()
-    for path, fingerprint, start, end, symbol, similarity in rows:
-        try:
-            text = workspace.read(path)
-        except ValueError:
-            stale.add(path)
+        revision = db.execute("SELECT revision FROM code_revisions WHERE workspace=%s",
+                              (key,)).fetchone()
+        cache_key = (query_id, revision)
+        cached = cache_key in _rankings
+        if cached:
+            _rankings.move_to_end(cache_key)
+            rows = _rankings[cache_key]
+        else:
+            count = db.execute("""SELECT count(*) FROM (SELECT 1 FROM code_chunks
+                                WHERE workspace=%s LIMIT 64) c""", (key,)).fetchone()[0]
+            if not count:
+                raise ToolError("No index for this workspace. Run /index first.")
+            if query_id in _vectors:
+                _vectors.move_to_end(query_id)
+                vector = _vectors[query_id]
+            else:
+                async with httpx.AsyncClient(base_url="http://127.0.0.1:11434",
+                                             trust_env=False, timeout=90) as client:
+                    vector, = await embed(client, [query])
+                remember(_vectors, query_id, vector)
+            rows = candidates(db, key, vector, query, count)
+            remember(_rankings, cache_key, rows)
+    matches, stale, verified = [], set(), {}
+    for path, fingerprint, start, end, symbol, similarity, keyword_rank in rows:
+        if path in stale or (keyword_rank is None and similarity < 0.25):
             continue
-        if digest(VERSION + text) != fingerprint:
-            stale.add(path)
-            continue
+        if path not in verified:
+            try:
+                text = workspace.read(path)
+            except ValueError:
+                stale.add(path)
+                continue
+            if digest(VERSION + text) != fingerprint:
+                stale.add(path)
+                continue
+            verified[path] = text.splitlines()
         matches.append({"path": path, "line": start, "end_line": end, "symbol": symbol,
                         "cosine": round(similarity, 4),
-                        "text": "\n".join(text.splitlines()[start-1:end])[:1000]})
+                        "text": "\n".join(verified[path][start-1:end])[:1000]})
         if len(matches) == limit:
             break
-    return {"matches": matches, "stale_files_skipped": len(stale)}
+    return {"matches": matches, "stale_files_skipped": len(stale), "cache_hit": cached}

@@ -537,3 +537,22 @@ DEVPILOT_TEST_RAG=1 uv run python -m unittest tests.test_rag
 Hit@5 counts questions whose expected file appears in the first five chunks.
 MRR@5 averages the reciprocal of its first rank, with zero for misses.
 These checks measure retrieval on a small example, independent of answer quality.
+
+### HNSW and repeated queries
+
+Run `/index` once to upgrade an existing database. PostgreSQL builds a cosine
+HNSW index (m 16, ef_construction 128) and a GIN index for keyword matching.
+Search requests up to 64 candidates from each method with ef_search 160.
+PostgreSQL can choose an exact scan for small projects. If workspace filtering
+leaves too few vector neighbors, DevPilot retries with an exact distance sort.
+Approximate search may miss relevant results even when the list is full.
+
+Within one MCP server process, two 128-entry LRU caches reuse query embeddings
+and ranked metadata. A committed index change invalidates the affected workspace's
+rankings. Each search rechecks source fingerprints, including on cache hits.
+Run `/index` after editing to make new content searchable. Restarting chat clears
+memory caches. Separate CLI invocations start fresh processes.
+
+The retrieval evaluator reports first and repeated query times excluding answer
+generation. The cosine cutoff of 0.25 for hits without keyword evidence is a
+heuristic. Review citations, especially for questions outside the project.

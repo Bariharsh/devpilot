@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, skipUnless
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import httpx
 
@@ -49,6 +49,20 @@ class RetrievalTests(IsolatedAsyncioTestCase):
         self.assertIn("app.py:3-6", answer)
         client.call_tool.assert_awaited_with("semantic_search", {"query": "what?"})
 
+    def test_cache_eviction(self):
+        cache = rag.OrderedDict()
+        for i in range(129):
+            rag.remember(cache, i, i)
+        self.assertEqual(len(cache), 128)
+        self.assertNotIn(0, cache)
+
+    def test_filtered_vector_fallback(self):
+        db = Mock()
+        db.execute.return_value.fetchall.side_effect = [[], [("main.py", 1, 0.1)], []]
+        rag.candidates(db, "workspace", "[1]", "main", 1)
+        self.assertIn(") + 0 LIMIT", db.execute.call_args_list[2].args[0])
+        self.assertEqual(db.execute.call_args.args[1][0], ["main.py"])
+
     @skipUnless(os.getenv("DEVPILOT_TEST_RAG") == "1", "requires local PostgreSQL and Ollama")
     async def test_incremental_index(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -61,11 +75,19 @@ class RetrievalTests(IsolatedAsyncioTestCase):
             self.assertEqual((await rag.index(workspace, progress))["files"], 1)
             self.assertEqual((await rag.index(workspace, progress))["embedded"], 0)
             self.assertEqual((await rag.search(workspace, "hello"))["matches"][0]["path"], "app.py")
+            with patch.object(rag, "embed", side_effect=AssertionError("unexpected embedding")):
+                repeat = await rag.search(workspace, "hello")
+                self.assertTrue(repeat["cache_hit"])
             source.write_text("def greet(): return 'hi'")
             self.assertFalse((await rag.search(workspace, "hello"))["matches"])
             self.assertEqual((await rag.index(workspace, progress))["updated"], 1)
+            with patch.object(rag, "embed", side_effect=AssertionError("query vector lost")):
+                refreshed = await rag.search(workspace, "hello")
+                self.assertFalse(refreshed["cache_hit"])
+                self.assertNotIn("hello", str(refreshed["matches"]))
             source.unlink()
             self.assertEqual((await rag.index(workspace, progress))["removed"], 1)
         finally:
             with rag.database() as db:
+                db.execute("DELETE FROM code_revisions WHERE workspace=%s", (rag.digest(str(workspace.root)),))
                 db.execute("DELETE FROM code_chunks WHERE workspace=%s", (rag.digest(str(workspace.root)),))
