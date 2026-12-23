@@ -185,3 +185,47 @@ class CodebaseTests(IsolatedAsyncioTestCase):
         self.assertIn("unavailable", model.await_args_list[3].args[0][-1].content)
         self.assertIn("My projects", model.await_args.args[0][-1].content)
         self.assertFalse(model.await_args.kwargs.get("tools"))
+
+    def test_language_independent_files(self):
+        from servers.codebase_server import edits, rag
+
+        for name in ("Main.hs", "start", "app.futurelang", "page.astro", "lib.nim"):
+            (self.root / name).write_text("x" * 4095 + "λ")
+            self.assertTrue(self.workspace.read(name).endswith("λ"))
+            self.assertIn(name, self.workspace.walk()[0])
+            self.assertEqual(edits.plan(self.workspace, name, "λ", "π", False).after[-1], "π")
+        draft = edits.plan(self.workspace, "example.newlang", "", "hello", True)
+        self.assertEqual(draft.after, "hello")
+        for name, raw in (("bundle.dat", b"\x00"), ("bad.bin", b"\xff"), ("doc.pdf", b"%PDF-1.4"),
+                          ("identity.key", b"private"), ("backup", b"-----BEGIN OPENSSH PRIVATE KEY-----"),
+                          ("late", b"x" * 5000 + b"\x00")):
+            (self.root / name).write_bytes(raw)
+            with self.assertRaises(ValueError):
+                self.workspace.read(name)
+        paths = self.workspace.walk()[0]
+        self.assertNotIn("identity.key", paths)
+        self.assertNotIn("bundle.dat", paths)
+        indexed, _ = rag.sources(self.workspace)
+        self.assertIn("start", indexed)
+        self.assertIn("app.futurelang", indexed)
+        self.assertNotIn("late", indexed)
+        with self.assertRaises(ValueError):
+            edits.plan(self.workspace, "new.data", "", "bad\x01", True)
+
+    async def test_mixed_language_tools(self):
+        files = {"utils.zig": "pub fn greet() void {}",
+                 "page.astro": "export const greet = () => 'Hi'",
+                 "start": "function greet() { echo hello; }"}
+        for name, code in files.items():
+            (self.root / name).write_text(code)
+        async with connect(workspace=self.root) as (session, _):
+            for tool, args in [("find_function", {"function_name": "greet"}),
+                               ("search_code", {"query": "greet"})]:
+                result = await session.call_tool(tool, args)
+                self.assertFalse(result.is_error)
+                paths = {hit["path"] for hit in result.structured_content["matches"]}
+                self.assertEqual(paths, set(files) | {"src/app.py"})
+            (self.root / "demo.custom").write_text("define: customGreeting")
+            result = await session.call_tool("find_function", {"function_name": "customGreeting"})
+            self.assertEqual(result.structured_content["fallback"], "literal")
+            self.assertEqual(result.structured_content["matches"][0]["path"], "demo.custom")

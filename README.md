@@ -397,7 +397,7 @@ uv run cli.py --workspace .. --prompt explain_project
 2. [connection.py](client/connection.py) starts `servers.codebase_server.server`
    over stdio from DevPilot's own directory. The workspace is passed once
    through the subprocess environment. Tool arguments cannot change it.
-3. [server.py](servers/codebase_server/server.py) registers eight tools, a static
+3. [server.py](servers/codebase_server/server.py) registers ten tools, a static
    resource, a Python module resource template and an onboarding prompt.
 4. [agent.py](client/agent.py) handles shortcuts directly. For natural
    language questions LangChain gives the model the local tools' schemas.
@@ -406,7 +406,7 @@ uv run cli.py --workspace .. --prompt explain_project
    opens files relative to a directory descriptor. Python's AST parser reads
    syntax without importing the project. This lets find_function distinguish
    a definition from a comment or call. Search_code uses literal text
-   across supported file types. Local reads bypass the GitHub cache.
+   across eligible UTF-8 files. Local reads bypass the GitHub cache.
 
 Use `/onboard` in chat to run the prompt through the agent. For a single question:
 
@@ -422,7 +422,10 @@ uv run cli.py --workspace .. --ask "Where is ask defined? Cite the file and line
   separated by workspace and provider. Use temporary chat for sensitive work.
 - Select a trusted project folder on Linux. The local server supports reviewed text edits. It does not run shell commands,
   authenticate to GitHub or expose a local HTTP endpoint.
-  Only supported source and documentation formats are readable.
+  Files can use any extension or no extension. Discovery samples the first 4 KiB,
+  then reads, searches, indexing and reviewed edits validate the whole text.
+  `/find` uses Python ASTs and heuristic declaration matching for other languages.
+  Use `/search` to find literal identifiers when syntax is unfamiliar.
   Hidden names, common secret filenames, build outputs, virtual environments,
   symlinks, multi-link files and special files are excluded. Filters do not
   implement .gitignore or detect credentials embedded in otherwise allowed source.
