@@ -479,6 +479,40 @@ Review the diff before approving. No automatic deletion or shell command is
 available. Local mode defaults to Ollama. Explicit Groq use sends matching
 source excerpts to the cloud. File name filters cannot detect embedded secrets.
 
+## Switching MCP servers in one chat
+
+From the client directory, launch a workspace chat.
+
+```bash
+uv run cli.py --workspace /path/to/project --chat --trace --provider groq
+```
+
+```text
+What is this local project about?
+Use GitHub MCP
+/repo fastapi/fastapi
+Show recent commits
+/where
+/local
+/tree
+/github /overview
+```
+
+The chat starts on local files. A rule-based router starts GitHub MCP on
+demand for GitHub commands and common requests about commits, issues and pull
+requests. Ambiguous follow-ups stay on the active server. Use `/github` or
+`/local` alone or before a question to override the route. Each turn uses
+one server. Separate tool lists and conversation histories prevent a local
+file path from being interpreted as a GitHub tool argument from a previous
+turn. `/clear` clears both histories and the selected repository.
+
+Public repository reads work without a token. Add `--authenticated` to the
+workspace chat command for private GitHub access and approved issue creation.
+The GitHub token goes only to the GitHub server. Local edits and issue creation
+keep their respective terminal approvals. The selected LLM provider is shared
+by both routes. Groq receives questions and any excerpts or results used by
+the model. Automatic routing is limited to interactive workspace chat.
+
 ## Automatic workspace retrieval
 
 Start PostgreSQL with `uv run scripts/postgres.py` from DevPilot. From the client

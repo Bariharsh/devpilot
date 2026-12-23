@@ -185,6 +185,7 @@ class CodebaseTests(IsolatedAsyncioTestCase):
         self.assertIn("unavailable", model.await_args_list[3].args[0][-1].content)
         self.assertIn("My projects", model.await_args.args[0][-1].content)
         self.assertFalse(model.await_args.kwargs.get("tools"))
+        self.assertEqual([m.type for m in model.await_args.args[0]], ["system", "human"])
 
     def test_language_independent_files(self):
         from servers.codebase_server import edits, rag

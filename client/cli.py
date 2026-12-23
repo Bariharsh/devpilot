@@ -49,8 +49,8 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
             print(message, file=sys.stderr)
 
     if workspace is not None:
-        if http or authenticated or overview or repo or tool in {"create_issue", "repository_brief"}:
-            return "Local workspaces use read-only stdio. Remove GitHub and HTTP options.", True
+        if http or (authenticated and not interactive) or overview or repo or tool in {"create_issue", "repository_brief"}:
+            return "Use --workspace --chat for authenticated GitHub switching. Remove HTTP and standalone GitHub options.", True
         workspace = Path(workspace).expanduser().resolve()
         if not workspace.is_dir() or workspace in (Path("/"), Path.home()):
             return "Select an existing project directory, not root or home.", True
@@ -132,7 +132,8 @@ async def run(tool=None, arguments=None, *, trace=False, schema=False, question=
                         else:
                             from chat import chat
                         return await chat(runtime, tools, model, log, provider, thread_id,
-                                          authenticated=authenticated, issue_handler=issue_handler)
+                                          authenticated=authenticated, issue_handler=issue_handler,
+                                          github_env=env if workspace else None)
                     if question:
                         if __package__:
                             from .agent import ask
