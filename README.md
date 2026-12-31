@@ -1,10 +1,141 @@
 # DevPilot
 
-Explore GitHub with an MCP server and a Python command-line client.
-Most read tools work without an LLM or a token for public repositories.
-Natural language questions use LangChain and Groq by default, with local Ollama available.
+DevPilot is a Python command-line assistant for exploring local code and GitHub
+repositories. You can call tools directly, ask a model to choose tools, or plan
+a change and review the proposed edits. This guide uses DevPilot's own source
+as the practice project.
 
-## Try it
+[First run](#first-run) · [Learning path](#learning-path) · [Architecture](#architecture) · [Quality metrics](#quality-metrics) · [Troubleshooting](#troubleshooting)
+
+## First run
+
+Install [uv](https://docs.astral.sh/uv/) and open a terminal in the repository
+root, the directory containing `pyproject.toml` and `uv.lock`. DevPilot requires
+Python 3.14 or newer. The first sync needs internet access to download missing
+dependencies. Both exercises below work offline after installation.
+
+```bash
+uv sync --locked
+uv run python -m client.cli --trace --schema list_issues
+uv run python -m client.cli --workspace . --no-auto-rag --trace list_directory '{"path":"client"}'
+```
+
+**Read the two traces side by side.** The first command starts the GitHub
+server and shows the input schema for `list_issues`. Look for `owner` and
+`repo`. The client discovered what it could ask for without contacting GitHub.
+
+The second command starts the local server. The dot sets the workspace to
+your current directory. Look for these entries among the output.
+
+```text
+→ initialize
+→ tools/list
+→ tools/call list_directory "client"
+```
+
+You should see `client/agent.py` in the returned paths. The statistics should
+show one MCP tool call and zero model calls. Try changing `client` to
+`evaluations` in the JSON. Predict which part of the trace will change.
+
+### What to install next
+
+| Goal | Additional setup |
+| --- | --- |
+| Read public GitHub data | Internet access. Most read tools work without a token. |
+| Ask questions in natural language | [Choose Groq or Ollama](#providers). Groq is the default and may receive source excerpts. |
+| Access private repositories | [Configure GitHub access](#github-access) and use `--authenticated`. A Groq key cannot grant repository access. |
+| Search by meaning | [Start PostgreSQL and Ollama](#retrieval) for the local index and embeddings. |
+| Inspect traces or score answers | Follow the optional [observability](#tracing) or [evaluation](#scoring) setup when you reach those lessons. |
+
+Examples use the repository root unless a lesson explicitly switches to
+`client/`. In that directory, `uv run cli.py --workspace ..` selects the same
+workspace as `uv run python -m client.cli --workspace .` from the root.
+Commands starting with `/` belong at the interactive `You>` prompt.
+
+## Learning path
+
+Each row is a practical checkpoint. Start with the leftmost link and use the
+question to decide when to move on.
+
+| Lesson | Question to answer by experimenting |
+| --- | --- |
+| 1. [MCP session](#session) and [public GitHub calls](#public-github) | Which messages happen before a tool runs? |
+| 2. [Model selection](#providers) and [argument repair](#repair) | How does a question become separate owner and repo arguments? |
+| 3. [Chat history](#history) and [GitHub permissions](#github-access) | What survives a restart, and who confirms an issue before posting? |
+| 4. [Advanced MCP](#advanced) and [integrated CLI](#integrated) | When would you use a tool, resource, prompt, sampling or elicitation? |
+| 5. [Local navigation](#local-project) and [server routing](#routing) | Which server should answer a question about an uncommitted file? |
+| 6. [Automatic indexing](#automatic) and [RAG](#retrieval) | Can you find the supporting line before asking for an answer? |
+| 7. [LangGraph](#supervision) and [development workflows](#workflows) | Where does a plan pause for approval, and how do you recover from a bad edit? |
+| 8. [Langfuse](#tracing) and [retrieval traces](#rag-traces) | Did the time go into searching, generating or retrying? |
+| 9. [Datasets](#datasets), [RAGAS](#scoring) and [agent evaluation](#agent-eval) | Did the agent choose the right tool, retrieve evidence and answer correctly? |
+| 10. [Regression tests](#regression), [CI](#ci) and [benchmarks](#benchmarks) | Can you make a change faster while preserving quality? |
+
+## Architecture
+
+The **Model Context Protocol (MCP)** defines how a client discovers and uses
+capabilities offered by a server. DevPilot hosts the client. For the first
+exercise the client starts a server process and exchanges messages over its
+standard input and output, a transport called **stdio**.
+
+```text
+Terminal → CLI
+            ├── direct command → named tool
+            └── question → agent or workflow → selected tools
+                                      │
+                       MCP client and session
+                         ├── GitHub server → GitHub API
+                         └── local server  → workspace files
+                                          → optional search index
+```
+
+Follow one question through the implementation.
+
+1. **Choose the task.** [The CLI](client/cli.py) parses flags.
+   [The connection](client/connection.py) opens the session and negotiates capabilities.
+2. **Choose the action.** For model-driven questions, [the agent](client/agent.py)
+   uses LangChain to give the model tool descriptions and receive structured
+   calls. [The supervisor](client/supervisor.py) uses LangGraph to coordinate
+   multi-step work. A direct command already names its tool.
+3. **Run the tool.** [The runtime](client/runtime.py) handles calls and results.
+   The [GitHub server](servers/github_server/server.py) and
+   [local server](servers/codebase_server/server.py) implement the operations.
+   A tool name such as `read_file` can exist on both servers. Check the route.
+4. **Ground an answer.** In retrieval-augmented generation (RAG),
+   [search](servers/codebase_server/rag.py) retrieves excerpts before generation.
+   [Citation checks](client/citations.py) help verify the answer against those
+   excerpts. A valid line reference alone cannot establish every claim.
+
+## Quality metrics
+
+Use a trace to explain a single request. Use a dataset of questions with known
+answers to find recurring failures. Use a benchmark to compare changes on the
+same questions.
+
+| Measurement | How to interpret it |
+| --- | --- |
+| Hit@5 | Did any expected evidence appear in the first five matches? |
+| MRR@5 | How early did the first correct match appear? Rank two earns 0.5 and a miss earns zero. Average over questions. |
+| Evidence recall | What fraction of all required evidence did search return? |
+| Answer accuracy | How often did the answer pass the fixture's grading rules? |
+| Median and p95 latency | How long did a typical request take, and how slow were the slowest few percent? |
+
+For example, if a question needs two lines and only one appears at rank two,
+the query gets a hit, a reciprocal rank of 0.5 and 50% evidence recall. Check
+the missing line before switching generators.
+
+## Troubleshooting
+
+| Symptom | First check |
+| --- | --- |
+| GitHub returns 404 | Check the exact owner, repository and resource. Private repositories can also return 404 without access. |
+| Local file missing | Check `--workspace` and use a relative path returned by `/tree`. Symlinks may be rejected. |
+| Groq rate limit | Check the retry interval and model calls in the trace. Use a direct tool for a known operation. |
+| RAG cannot verify an answer | Run `/semantic` with the same question and inspect the returned paths and lines. Check the [index setup](#retrieval) if search is unavailable. |
+| No spans in the dashboard | The first trace demo runs in memory. Follow the [dashboard exercise](#tracing) to enable export. |
+
+<a id="public-github"></a>
+
+## Try public GitHub tools
 
 Run these commands from the devpilot directory with uv installed.
 
@@ -49,6 +180,8 @@ access errors and commit titles. Live examples require internet access and count
 against GitHub API rate limits. Issue pages can be short or empty because GitHub
 paginates before DevPilot filters out pull requests.
 
+<a id="session"></a>
+
 ## Lab 1 — Watch a session
 
 Run each command from the devpilot directory. The first two work offline.
@@ -67,6 +200,8 @@ Compare the last step in each trace.
 
 The trace summarizes SDK operations on stderr and leaves JSON results on stdout.
 It adds an explicit discovery step before calls so you can see which tools the server advertises.
+
+<a id="providers"></a>
 
 ## Lab 2 — Choose a model provider
 
@@ -108,6 +243,8 @@ Each --ask starts a fresh session. The token is omitted unless you pass --authen
 By default GitHub receives anonymous API requests. Direct MCP tool commands work without
 either model provider or a Groq key.
 
+<a id="repair"></a>
+
 ## Lab 3 — Repair tool arguments and count files
 
 From devpilot/client, compare agent mode with a direct call.
@@ -129,6 +266,8 @@ string to an integer. A conflicting owner or a schema error returns feedback
 to the model before any network request to GitHub. One correction is allowed
 per question within the four-call budget. Transient GET failures can be retried once.
 Direct calls always use the server's original validation.
+
+<a id="history"></a>
 
 ## Lab 4 — Follow-up questions and saved conversations
 
@@ -158,6 +297,8 @@ Named chats store unencrypted checkpoints including earlier tool results on
 disk, even after they leave the active context. The database directory is
 ignored by Git. Groq receives recent context when you use it. Clearing local
 history cannot retract requests already sent to a provider.
+
+<a id="github-access"></a>
 
 ## Lab 5 — GitHub authentication, files and pull requests
 
@@ -211,6 +352,8 @@ uv run cli.py --authenticated create_issue '{"owner":"Bariharsh","repo":"devpilo
 Review the JSON. Type `create` (any capitalization) to publish or press Enter to cancel.
 The server consumes approval once and checks every field before sending a POST.
 If the connection drops, check GitHub before retrying to avoid duplicates.
+
+<a id="advanced"></a>
 
 ## Lab 6 — Advanced MCP
 
@@ -274,6 +417,8 @@ From the devpilot root, inspect the stdio server independently with Node and npx
 ```bash
 env -u GITHUB_TOKEN -u GROQ_API_KEY npx --yes @modelcontextprotocol/inspector --cli .venv/bin/python -m servers.github_server.server --method resources/list
 ```
+
+<a id="integrated"></a>
 
 ## Phase 8.5 — Use the integrated CLI
 
@@ -354,6 +499,8 @@ and writes. GitHub issue creation still requires exact terminal approval.
   provider-reported LangChain token usage to stderr. Elapsed time excludes
   startup and includes in-turn input. Token figures exclude the separate
   sampling callback. Missing provider usage is marked unavailable.
+
+<a id="local-project"></a>
 
 ## Phase 9 — Explore a local project
 
@@ -493,6 +640,8 @@ Review the diff before approving. Terminal operations use a separate server
 with its own approval. Local mode defaults to Ollama. Explicit Groq use sends matching
 source excerpts to the cloud. File name filters cannot detect embedded secrets.
 
+<a id="routing"></a>
+
 ## Switching MCP servers in one chat
 
 From the client directory, launch a workspace chat.
@@ -527,6 +676,8 @@ keep their respective terminal approvals. The selected LLM provider is shared
 by both routes. Groq receives questions and any excerpts or results used by
 the model. Single-server switching is available in workspace chat.
 
+<a id="automatic"></a>
+
 ## Automatic workspace retrieval
 
 Start PostgreSQL with `uv run scripts/postgres.py` from DevPilot. From the client
@@ -545,6 +696,8 @@ Ask normal questions without typing `/index` or `/rag`.
   disable background and automatic retrieval while keeping manual commands.
 - Index data persists locally. Groq can receive automatically selected excerpts.
   Select only workspaces you trust and use Ollama for local inference.
+
+<a id="retrieval"></a>
 
 ## Phase 10 · Local code search and retrieval-augmented generation
 
@@ -685,6 +838,8 @@ They check expected values and exact lines or abstention. They do not estimate
 accuracy on arbitrary code explanations. The neural models increase CPU work
 on initial indexing and uncached queries.
 
+<a id="supervision"></a>
+
 ## Phase 11 · LangGraph supervisor
 
 Start in `devpilot/client`. Supply your local project directory and the actual
@@ -793,6 +948,8 @@ them. Only allowlist read tools you trust. These direct commands do not use
 DevPilot's built-in write approvals. Extra servers are available for explicit
 calls and are outside the supervisor's automatic plan.
 
+<a id="workflows"></a>
+
 ## Phase 11.1–11.8 · Workspace development workflows
 
 From DevPilot run `uv sync --locked`. The terminal server requires Linux and
@@ -880,6 +1037,8 @@ test output used by the model can leave your machine.
   Three jobs can run at once. Up to 30 results stay in memory until chat ends.
   Jobs have no edit, issue creation or terminal approval capabilities.
 
+<a id="tracing"></a>
+
 ## Phase 11.9.1 · Your first Langfuse trace
 
 Run from the DevPilot root with the optional observability dependencies.
@@ -956,6 +1115,8 @@ The custom GenerationCallback in client/telemetry.py pairs start and end/error
 events by run ID. It exports model identifiers and usage without forwarding
 message bodies, generated text, tool arguments or raw exception messages.
 
+<a id="rag-traces"></a>
+
 ## Phase 11.9.4 · Follow retrieval across the MCP boundary
 
 Start PostgreSQL with `uv run scripts/postgres.py` if needed. In a second terminal
@@ -1023,6 +1184,8 @@ counts without the answer text. Exact quotes and term overlap are heuristics,
 not a guarantee of semantic correctness. Declaration lookup is bounded and
 does not resolve dynamic values or full language-specific scopes.
 
+<a id="datasets"></a>
+
 ## Phase 11.9.5 · Ground-truth datasets
 
 Run these commands from the DevPilot root. Validation works offline without PostgreSQL,
@@ -1066,6 +1229,8 @@ clarification, no repository tool should be called until the user supplies a tar
 Never replay write scenarios against a real repository. Validation checks consistency,
 not agent performance. Keep reference answers separate from the generated response
 and retrieved contexts collected at evaluation time.
+
+<a id="scoring"></a>
 
 ## Phase 11.9.6 · RAGAS evaluation
 
@@ -1124,6 +1289,8 @@ independent of judge selection. Choosing `--judge groq` sends evaluation inputs,
 including relevant code excerpts, to Groq using GROQ_API_KEY. Embeddings and answer
 generation remain local. Use only approved material with cloud judging.
 
+<a id="agent-eval"></a>
+
 ## Phase 11.9.7 · Agent evaluation
 
 Run from the DevPilot root in a dedicated CLI process. The scripted baseline
@@ -1177,6 +1344,8 @@ uv run --extra observability python -m evaluations.run --suite agent --case tree
 Look for the evaluation request and numeric `devpilot.agent.*` scores. Local
 reports include trace IDs when available. Prompts and file contents are omitted.
 
+<a id="regression"></a>
+
 ## Phase 11.9.8 · Regression testing
 
 Run the focused suite from the DevPilot root. It requires no model, credentials,
@@ -1222,6 +1391,8 @@ Reports do not contain source hashes. Investigate changes before replacing a bas
 Exit codes are 0 for pass, 1 for a detected regression and 2 for an invalid or
 incompatible report, including missing results, evaluation errors and different judges.
 
+<a id="ci"></a>
+
 ## Phase 11.9.9 · GitHub Actions
 
 The [DevPilot evaluation workflow](.github/workflows/evaluation.yml) runs on pushes,
@@ -1250,6 +1421,8 @@ DEVPILOT_AGENT_REPORT=.devpilot/ci/agent.json uv run --no-sync python -m pytest 
 uv run --no-sync python -m evaluations.regression .devpilot/ci/agent.json
 python3 scripts/ci_summary.py .devpilot/ci
 ```
+
+<a id="benchmarks"></a>
 
 ## Phase 11.9.10 · Model and retrieval benchmarks
 
