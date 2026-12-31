@@ -13,7 +13,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver import Context
 from pydantic import BaseModel, Field
 
-from . import edits, rag
+from . import edits, rag, tracing
 from .search import locate
 
 from .workspace import Workspace
@@ -260,13 +260,19 @@ def build_server(root):
     @mcp.tool()
     async def index_workspace(ctx: Context) -> Result:
         """Incrementally embed allowed local source files into PostgreSQL using local models."""
-        return await rag.index(workspace, ctx.report_progress)
+        with tracing.request(ctx.request_context.meta, "rag.index") as metrics:
+            result = await rag.index(workspace, ctx.report_progress)
+            metrics.update({k: v for k, v in result.items() if isinstance(v, int)})
+            return result
 
     @mcp.tool()
-    async def semantic_search(query: Annotated[str, Field(min_length=1, max_length=2000)],
-                              limit: Annotated[int, Field(ge=1, le=10)] = 5) -> Result:
+    async def semantic_search(ctx: Context, query: Annotated[str, Field(min_length=1, max_length=2000)],
+                              limit: Annotated[int, Field(ge=1, le=10)] = 5, recovery: bool = False) -> Result:
         """Retrieve local source by meaning and keywords from the existing index."""
-        return await rag.search(workspace, query, limit)
+        with tracing.request(ctx.request_context.meta, "rag.retrieve") as metrics:
+            result = await rag.search(workspace, query, limit, recovery=recovery)
+            metrics.update(limit=limit, matches=len(result["matches"]), cache_hit=result["cache_hit"])
+            return result
 
     @mcp.resource("codebase://tree", mime_type="application/json")
     def project_tree() -> str:
@@ -290,4 +296,7 @@ def build_server(root):
 
 
 if __name__ == "__main__":
-    build_server(os.environ["DEVPILOT_WORKSPACE"]).run(transport="stdio")
+    try:
+        build_server(os.environ["DEVPILOT_WORKSPACE"]).run(transport="stdio")
+    finally:
+        tracing.shutdown()

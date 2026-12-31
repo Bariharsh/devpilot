@@ -120,7 +120,7 @@ def impact(workspace, symbol, depth=2):
     return {"edges": found, "partial": partial or len(names) > 5, "skipped": skipped}
 
 
-def enrich(workspace, query, matches, limit):
+def enrich(workspace, query, matches, limit, metrics=None):
     if not re.search(
         r"\b(call\w*|impact|depend\w*|uses?|imports?|break\w*|references?)\b",
         query,
@@ -128,7 +128,10 @@ def enrich(workspace, query, matches, limit):
     ):
         return matches
     extras = []
-    for edge in impact(workspace, query)["edges"]:
+    edges = impact(workspace, query)["edges"]
+    if metrics is not None:
+        metrics.update(edges=len(edges), symbols=len({e[k] for e in edges for k in ("source", "target")}))
+    for edge in edges:
         path, number = edge["path"], edge["line"]
         try:
             rows = workspace.read(path).splitlines()

@@ -1,0 +1,8 @@
+{"id": "tree", "user_input": "/tree", "server": "local", "expected": "execute", "tools": ["get_project_structure"]}
+{"id": "search", "user_input": "/semantic navbar", "server": "local", "expected": "execute", "tools": ["semantic_search"]}
+{"id": "impact", "user_input": "/impact login", "server": "local", "expected": "execute", "tools": ["get_impact"]}
+{"id": "commits", "user_input": "Show recent commits in demo/site", "server": "github", "expected": "execute", "tools": ["get_commit_history"]}
+{"id": "tests", "user_input": "/test", "server": "terminal", "expected": "approval", "tools": ["run_tests"]}
+{"id": "build", "user_input": "/build", "server": "terminal", "expected": "approval", "tools": ["run_build"]}
+{"id": "lint", "user_input": "/lint", "server": "terminal", "expected": "approval", "tools": ["run_linter"]}
+{"id": "status", "user_input": "/git-status", "server": "terminal", "expected": "approval", "tools": ["git_status"]}

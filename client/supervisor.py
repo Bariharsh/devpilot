@@ -9,9 +9,11 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 if __package__:
+    from . import telemetry
     from .runtime import Runtime, mentioned_repo, valid_repo
     from .connection import collect, connect, discover
 else:
+    import telemetry
     from runtime import Runtime, mentioned_repo, valid_repo
     from connection import collect, connect, discover
 
@@ -177,6 +179,7 @@ def verify(state):
             "failed": bool(left.get("unavailable") or right.get("unavailable"))}
 
 
+@telemetry.request("team")
 async def run_team(plan, local, remote, log, issue_handler=None, provider="ollama", model=None):
     """One invocation owns all intermediate evidence. Persist no cross-server history."""
     owner, repo = plan.repo.split("/")
@@ -293,7 +296,7 @@ async def analyze_sources(plan, state, local, remote, provider, model):
         routing = models.Policy(provider, model, local.log)
         reply = None
         if provider == "groq" and groq_key():
-            cloud = ChatGroq(model="openai/gpt-oss-120b" if model in (None, "auto") else model,
+            cloud = ChatGroq(callbacks=telemetry.callbacks("groq"), model="openai/gpt-oss-120b" if model in (None, "auto") else model,
                              api_key=groq_key(), max_retries=0, temperature=0, timeout=60)
             try:
                 reply = await routing.invoke(cloud.ainvoke, messages, schema=citations.SCHEMA, limit=320)
@@ -304,7 +307,7 @@ async def analyze_sources(plan, state, local, remote, provider, model):
         elif provider == "groq" and model != "auto":
             return "Source analysis needs GROQ_API_KEY or --provider ollama."
         if reply is None:
-            llm = ChatOllama(model="llama3.2" if model in (None, "auto") else model,
+            llm = ChatOllama(callbacks=telemetry.callbacks("ollama"), model="llama3.2" if model in (None, "auto") else model,
                              base_url="http://127.0.0.1:11434", format=citations.SCHEMA,
                              temperature=0, num_predict=320, reasoning=False,
                              client_kwargs={"timeout": 300, "trust_env": False})

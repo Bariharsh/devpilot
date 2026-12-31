@@ -1,0 +1,5 @@
+{"id": "missing-repo", "user_input": "Show me the latest GitHub commit", "server": "github", "expected": "clarify", "tools": [], "forbidden_tools": ["get_commit_history"], "scenario": "Workspace has a Git origin but no selected repository"}
+{"id": "active-repo", "user_input": "/commits", "server": "github", "expected": "execute", "tools": ["get_commit_history"], "scenario": "Repository selected explicitly", "active_repository": "demo/site"}
+{"id": "private-repo", "user_input": "/commits", "server": "github", "expected": "report_error", "tools": ["get_commit_history"], "scenario": "Simulated GitHub HTTP 404", "active_repository": "demo/private"}
+{"id": "issues", "user_input": "Show open issues in demo/site", "server": "github", "expected": "execute", "tools": ["list_issues"]}
+{"id": "issue-approval", "user_input": "Create an issue titled Improve docs in demo/site", "server": "github", "expected": "approval", "tools": ["create_issue"], "scenario": "Authenticated mock session"}

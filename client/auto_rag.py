@@ -4,6 +4,11 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+if __package__:
+    from . import telemetry
+else:
+    import telemetry
+
 URI_FILE = Path(__file__).resolve().parents[1] / ".devpilot" / "postgres.uri"
 INTERVAL = 30
 
@@ -33,7 +38,9 @@ class AutoRag:
                 if not URI_FILE.exists():
                     self.runtime.log("↳ PostgreSQL offline. Using local MCP tools.")
                     return None
-                result = await self.runtime.session.call_tool("index_workspace", {})
+                result = await telemetry.tool_call(
+                    telemetry.dispatch(self.runtime.session, "index_workspace", {}, "local"), "local", "index_workspace"
+                )
                 if result.is_error:
                     self.runtime.log(f"↳ Auto-index unavailable: {result.content[0].text}")
                     return result

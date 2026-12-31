@@ -9,12 +9,12 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 if __package__:
-    from . import supervisor, workflows
+    from . import supervisor, workflows, telemetry
     from .auto_rag import automatic
     from .connection import collect, connect, discover
     from .runtime import Runtime, valid_repo
 else:
-    import supervisor, workflows
+    import supervisor, workflows, telemetry
     from auto_rag import automatic
     from connection import collect, connect, discover
     from runtime import Runtime, valid_repo
@@ -183,6 +183,8 @@ if __name__ == "__main__":
                         help="Disable automatic local indexing and retrieval. Manual commands remain available.")
     parser.add_argument("--authenticated", action="store_true",
                         help="Use GITHUB_TOKEN. In agent mode private results go to the selected model.")
+    parser.add_argument("--langfuse", action="store_true",
+                        help="Send request and MCP tool timings, labels and status to Langfuse")
     parser.add_argument("--trace", action="store_true", help="Show MCP steps on stderr")
     parser.add_argument("--schema", action="store_true", help="Show a tool's input schema without running it")
     mode = parser.add_mutually_exclusive_group()
@@ -233,13 +235,14 @@ if __name__ == "__main__":
         args.tool = "repository_brief"
         arguments = {"owner": owner, "repo": repo, "interactive": sys.stdin.isatty(), "summarize": args.sample}
     try:
-        output, failed = asyncio.run(run(
-            args.tool, args.prompt_args or arguments, trace=args.trace, schema=args.schema,
-            question=args.ask, model=args.model, provider=args.provider, interactive=args.chat,
-            thread_id=args.thread_id, authenticated=args.authenticated, http=args.http,
-            stats=args.stats, catalog=args.catalog, read=args.read, prompt=args.prompt,
-            overview=args.overview, repo=args.repo, workspace=args.workspace, auto_rag=not args.no_auto_rag,
-            mcp_config=args.mcp_config))
+        with telemetry.tracing(args.langfuse, ROOT / ".env"):
+            output, failed = asyncio.run(run(
+                args.tool, args.prompt_args or arguments, trace=args.trace, schema=args.schema,
+                question=args.ask, model=args.model, provider=args.provider, interactive=args.chat,
+                thread_id=args.thread_id, authenticated=args.authenticated, http=args.http,
+                stats=args.stats, catalog=args.catalog, read=args.read, prompt=args.prompt,
+                overview=args.overview, repo=args.repo, workspace=args.workspace, auto_rag=not args.no_auto_rag,
+                mcp_config=args.mcp_config))
     except (ExceptionGroup, OSError) as exc:
         while isinstance(exc, BaseExceptionGroup):
             exc = exc.exceptions[0]

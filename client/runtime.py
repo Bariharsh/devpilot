@@ -7,8 +7,10 @@ from collections import OrderedDict
 from time import monotonic
 
 if __package__:
+    from . import telemetry
     from .connection import progress
 else:
+    import telemetry
     from connection import progress
 
 READS = {
@@ -35,7 +37,8 @@ def mentioned_repo(text):
 
 
 class Runtime:
-    def __init__(self, session, log, stats=False):
+    def __init__(self, session, log, stats=False, *, terminal=False):
+        self.terminal = terminal
         self.session = session
         self.log = log
         self.stats = stats
@@ -76,10 +79,10 @@ class Runtime:
         if cached and monotonic() < cached[0]:
             self.hits += 1
             self.log(f"↳ cache hit {name}")
-            return cached[1]
+            return await telemetry.tool_call(asyncio.sleep(0, result=cached[1]), "github", name, "hit")
         if key in self.pending:
             self.hits += 1
-            return await self.pending[key]
+            return await telemetry.tool_call(self.pending[key], "github", name, "shared")
         task = asyncio.create_task(self._call(name, arguments))
         self.pending[key] = task
         try:
@@ -100,7 +103,10 @@ class Runtime:
         if self.workspace and name in {"read_file", "list_directory"}:
             path = " " + json.dumps(args.get("path", ""))
         self.log(f"→ tools/call {name}{path}")
-        result = await self.session.call_tool(name, args, progress_callback=progress)
+        server = "terminal" if self.terminal else "local" if self.workspace else "github"
+        result = await telemetry.tool_call(
+            telemetry.dispatch(self.session, name, args, server, progress_callback=progress), server, name
+        )
         if (self.auto_rag and name in {"edit_file", "edit_files", "rollback"} and not result.is_error
                 and result.structured_content.get("status") in {"created", "updated", "reverted"}):
             self.auto_rag.start(changed=True)
