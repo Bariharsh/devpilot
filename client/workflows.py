@@ -9,11 +9,13 @@ from langchain_groq import ChatGroq
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 if __package__:
+    from . import telemetry
     from . import models, project, supervisor
     from .connection import connect, collect
     from .agent import groq_key
     from .runtime import Runtime, mentioned_repo
 else:
+    import telemetry
     import models, project, supervisor
     from connection import connect, collect
     from agent import groq_key
@@ -216,6 +218,7 @@ class Workflow:
                 else ("openai/gpt-oss-120b" if coding else "openai/gpt-oss-20b")
             )
             llm = ChatGroq(
+                callbacks=telemetry.callbacks("groq"),
                 model=name,
                 api_key=groq_key(),
                 max_retries=0,
@@ -405,6 +408,7 @@ class Workflow:
             self.evidence.append({name: compact(data)})
         return "\n".join(compact(item, 3200) for item in self.evidence[-8:])
 
+    @telemetry.request("workflow")
     async def run(self, question):
         failed = False
         try:
@@ -412,7 +416,7 @@ class Workflow:
                 session, _ = await stack.enter_async_context(
                     connect(workspace=self.local.workspace, terminal=True)
                 )
-                self.terminal = Runtime(session, self.log)
+                self.terminal = Runtime(session, self.log, terminal=True)
                 for t in await collect(session.list_tools, "tools"):
                     if t.name in COMMANDS.values():
                         self.tools[t.name] = t

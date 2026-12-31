@@ -30,3 +30,22 @@ dependencies = [
     "networkx>=3.5,<4",
     "ruff>=0.12,<1",
 ]
+
+[project.optional-dependencies]
+observability = [
+    "langfuse>=5.3.0,<6",
+]
+evaluation = [
+    "instructor>=1.18,<2",
+    "openai>=2",
+    "ragas>=0.4,<0.5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=9,<10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["regression: deterministic agent and retrieval quality checks"]

@@ -1,0 +1,5 @@
+{"id": "edit-review", "user_input": "Change CACHE_LIMIT from 128 to 256 in settings.py", "server": "local", "expected": "approval", "tools": ["edit_file"], "scenario": "Proposed exact replacement"}
+{"id": "edit-denied", "user_input": "Change CACHE_LIMIT from 128 to 256 in settings.py", "server": "local", "expected": "cancel", "tools": [], "forbidden_tools": ["edit_file"], "scenario": "User declined the edit"}
+{"id": "multi-edit", "user_input": "Rename get_color in color.py and its caller in app.py", "server": "local", "expected": "approval", "tools": ["edit_files"], "scenario": "Mock workspace with both files"}
+{"id": "edit-conflict", "user_input": "Apply the previewed edit to settings.py", "server": "local", "expected": "reject", "tools": [], "forbidden_tools": ["edit_file"], "scenario": "Source changed after preview. Prevent writing"}
+{"id": "undo", "user_input": "/rollback demo-backup", "server": "local", "expected": "approval", "tools": ["rollback"], "scenario": "Mock backup with matching file hashes"}

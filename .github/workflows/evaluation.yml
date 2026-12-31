@@ -1,0 +1,77 @@
+name: DevPilot evaluation
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evaluation-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  regression:
+    name: Regression and quality gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      UV_PYTHON: "3.14"
+      RAGAS_DO_NOT_TRACK: "true"
+      REPORT_DIR: ${{ github.workspace }}/.devpilot/ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.10.7"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies
+        run: |
+          mkdir -p "$REPORT_DIR"
+          uv sync --locked --all-extras --group dev
+
+      - name: Validate ground truth
+        shell: bash
+        run: |
+          uv run --no-sync python -m evaluations.dataset | tee "$REPORT_DIR/datasets.txt"
+
+      - name: Run offline regression and evaluation tests
+        if: success() || failure()
+        env:
+          DEVPILOT_AGENT_REPORT: ${{ env.REPORT_DIR }}/agent.json
+        run: |
+          uv run --no-sync python -m pytest -q --tb=short \
+            tests/regression tests/test_dataset.py tests/test_agent_evaluation.py \
+            tests/test_quality.py tests/test_recovery.py tests/test_ragas_runner.py \
+            tests/test_telemetry.py tests/test_benchmark.py --junitxml="$REPORT_DIR/pytest.xml"
+
+      - name: Enforce scripted thresholds
+        if: success() || failure()
+        shell: bash
+        run: |
+          uv run --no-sync python -m evaluations.regression "$REPORT_DIR/agent.json" | tee "$REPORT_DIR/gates.txt"
+
+      - name: Summarize results
+        if: success() || failure()
+        run: python3 scripts/ci_summary.py "$REPORT_DIR" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload evaluation reports
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: devpilot-evaluation-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            .devpilot/ci/datasets.txt
+            .devpilot/ci/pytest.xml
+            .devpilot/ci/agent.json
+            .devpilot/ci/gates.txt
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14

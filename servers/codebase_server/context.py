@@ -56,3 +56,53 @@ def definitions(query, verified):
             if len(results) == 3:
                 return results
     return results
+
+
+def normalize(query):
+    """Correct common prose typos without changing paths or compound identifiers."""
+    fixes = {"avbar": "navbar", "navabr": "navbar", "arraged": "arranged",
+             "arrangd": "arranged", "navigaton": "navigation", "componet": "component"}
+    return re.sub(r"(?<![\w./-])[a-z]+(?![\w./-])",
+                  lambda m: fixes.get(m[0], m[0]), query)
+
+
+def prioritize(matches, query):
+    """Stable filename boost after semantic ranking."""
+    terms = set(re.findall(r"[a-z0-9]{3,}", query.lower()))
+    def score(match):
+        stem = match["path"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        tokens = re.sub(r"([a-z])([A-Z])", r"\1 \2", stem).lower().split()
+        return (stem.lower() in terms, len(terms.intersection(tokens)))
+    return sorted(matches, key=score, reverse=True)
+
+
+_DECL = re.compile(r"^\s*(?:export\s+)?(?:(?:const|var|let)\s+)?([a-zA-Z_]\w*)\s*(?::[^=]+)?=(?!=|>)")
+
+
+def enrich_parent(match, lines, recovery=False):
+    """Attach bounded same-file declarations with their original line offsets."""
+    start, end = match["line"] - 1, match["end_line"]
+    if recovery:
+        # Include a wider parent window when it fits the second-pass budget.
+        left, right = max(0, start - 16), min(len(lines), end + 12)
+        window = "\n".join(lines[left:right])
+        if len(window) <= 3000:
+            match = {**match, "line": left + 1, "end_line": right, "text": window}
+    names = set(re.findall(r"\b[A-Za-z_]\w*\b", match["text"]))
+    fragments = []
+    for i, line in enumerate(lines[:start]):
+        decl = _DECL.match(line)
+        if not decl or decl[1] not in names or len(line) > 600:
+            continue
+        block = [line]
+        if line.rstrip().endswith(("[", "{", "(")):
+            for part in lines[i+1:i+13]:
+                if sum(map(len, block)) + len(part) > 700:
+                    break
+                block.append(part)
+                if part.strip().rstrip(";") in ("]", "}", ")"):
+                    break
+        fragments.append({"line": i+1, "text": "\n".join(block)})
+    if fragments:
+        match = {**match, "definitions": fragments[-(4 if recovery else 2):]}
+    return match

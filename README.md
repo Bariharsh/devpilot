@@ -879,3 +879,407 @@ test output used by the model can leave your machine.
   server. Use `/tasks`, `/status 1`, `/results 1` and `/cancel 1`.
   Three jobs can run at once. Up to 30 results stay in memory until chat ends.
   Jobs have no edit, issue creation or terminal approval capabilities.
+
+## Phase 11.9.1 · Your first Langfuse trace
+
+Run from the DevPilot root with the optional observability dependencies.
+
+```bash
+uv run --extra observability python scripts/langfuse_demo.py
+```
+
+The default exercise stores spans in memory and discards them on exit.
+It uses a fixed example and never calls an LLM, GitHub or your workspace.
+Open `record_demo` in `scripts/langfuse_demo.py` to follow the steps.
+
+1. The outer context starts the root span `devpilot.demo`. The trace ID groups all work for this request.
+2. The nested context creates a child span `demo.route` and records a simulated routing decision for `/tree`.
+3. Leaving each context ends the span. The child finishes first.
+4. `flush()` drains queued spans before the script checks the trace ID and parent relationship.
+
+Run it twice. The trace ID should change while the two span names stay the same.
+
+### Optional dashboard exercise
+
+Create a project in your Langfuse instance. Add the project's base URL, public key and secret key
+to the existing ignored `.env` using the variable names in `.env.example`. Keep the keys private.
+
+```bash
+uv run --extra observability python scripts/langfuse_demo.py --send
+```
+
+This checks authentication and sends the synthetic trace to that project. Open the printed
+link and inspect the child span's input and output. Ordinary DevPilot chats remain unchanged.
+
+## Phase 11.9.2 · Trace a real agent request
+
+From the DevPilot root, use the same three Langfuse settings as the dashboard exercise.
+
+```bash
+uv run --extra observability python client/cli.py --workspace . --no-auto-rag --ask /tree --langfuse
+```
+
+Find `devpilot.request` in Langfuse. The root span records elapsed time, operation kind
+(agent, team or workflow) and status (success, error or cancelled). The SDK also
+reports standard instrumentation metadata. This integration omits prompts, answers,
+tool arguments, file paths and exception messages. Success means the operation
+reported no failure. It does not measure answer quality.
+
+For interactive use replace `--ask /tree` with `--chat`. Each dispatched agent
+operation gets a separate trace. A split GitHub and local turn can produce two.
+Chat controls such as /exit and direct CLI tool calls are outside these spans.
+The SDK batches exports and drains its queue on normal exit. The existing
+`--trace` flag only prints local diagnostics and does not enable Langfuse.
+
+Follow the `@telemetry.request` decorators in client/agent.py, client/supervisor.py
+and client/workflows.py to client/telemetry.py. The wrapper starts the span before
+awaiting the operation and closes it in a finally block, even on failure.
+
+## Phase 11.9.3 · Inspect model attempts
+
+From the DevPilot root, launch a chat with tracing enabled.
+
+```bash
+uv run --extra observability python client/cli.py --workspace . --chat --provider groq --model auto --langfuse
+```
+
+Compare `/tree` with a natural-language question such as “How does DevPilot select a model?”
+Groq may receive matching code. Choose `--provider ollama` for local inference.
+In Langfuse open the latest `devpilot.request` and expand `llm.generate`.
+Direct commands can finish without a generation. Each LangChain model attempt
+has its own duration, model label, provider, fallback flag and status.
+Input, output and total tokens appear when the model reports them.
+A rate_limited attempt may precede a retry or a successful Ollama fallback.
+During a Groq cooldown, only the fallback may appear.
+
+The custom GenerationCallback in client/telemetry.py pairs start and end/error
+events by run ID. It exports model identifiers and usage without forwarding
+message bodies, generated text, tool arguments or raw exception messages.
+
+## Phase 11.9.4 · Follow retrieval across the MCP boundary
+
+Start PostgreSQL with `uv run scripts/postgres.py` if needed. In a second terminal
+at the DevPilot root, use an indexed workspace or let the first index complete.
+
+```bash
+uv run --extra observability python client/cli.py --workspace . --chat --langfuse --trace
+```
+
+Run these commands in the same chat. The first two searches exercise the same
+in-memory caches. The final command adds answer generation.
+
+```text
+/index
+/semantic What calls get_commit_history?
+/semantic What calls get_commit_history?
+/rag What calls get_commit_history?
+```
+
+In Langfuse expand `devpilot.request → mcp.semantic_search → rag.retrieve`.
+Compare the child spans across the first two searches.
+
+- Query rewriting records lengths and a change flag. Cache lookups distinguish ranking,
+  embedding and reranking. A ranking hit skips query embedding and hybrid search.
+- Hybrid search reports candidate counts, similarity range and configured HNSW search
+  breadth. PostgreSQL chooses the physical query plan.
+- Source validation still runs on cached rankings. Check the stale file count.
+- Advanced retrieval reports reranking cache hits and selected counts. Context expansion
+  records character counts. Graph retrieval reports added excerpts and, when traversed,
+  edge and symbol counts. Graph traversal has no separate cache.
+- Under `mcp.index_workspace → rag.index`, scan and chunk spans record incremental
+  changes. Embedding and write spans appear only for changed batches.
+- Root counts distinguish actual tool calls, cache hits and shared in-flight calls.
+  MCP response size is serialized JSON bytes. Parent durations include child work.
+
+With `--langfuse`, the CLI passes the Langfuse project settings only to its built-in
+local codebase server. A W3C traceparent in MCP metadata under
+`devpilot.local/traceparent` connects RAG spans directly to the visible tool span.
+The MCP SDK can independently populate its standard transport context. The server
+exports fixed stage labels and aggregate metrics. Queries, source, vectors, paths
+and exception bodies are excluded. Idle background refreshes have no request parent
+and are skipped. Allow a few seconds for both exporters to finish.
+
+Run the local cross-process check with
+`DEVPILOT_TEST_RAG=1 uv run --extra observability python -m unittest tests.test_rag_telemetry`.
+It uses a temporary workspace, PostgreSQL and a loopback OTLP receiver with dummy keys.
+
+## Phase 11.9.4.7 · Adaptive RAG and citation recovery
+
+Try `/rag how the avbar items are arraged` in a project with a Navbar component.
+Retrieval normalizes a small set of common misspellings, boosts matching filenames
+among validated candidates and attaches nearby declarations from the same file.
+For simple literal arrays rendered with a direct `.map()`, order questions can
+return the declared sequence and line number without inference.
+
+For generated responses DevPilot keeps claims that pass its citation checks.
+If none pass, it requests a wider candidate pool and parent window and allows
+one more generation using the rejection categories. A second rejection returns
+source locations instead of displaying unsupported prose. This can cost another
+model request. The existing token budget and provider retry policy still apply.
+
+Use `--trace` to see rejection categories or inspect `rag.citation_verify` with
+`--langfuse`. The observation records the attempt, accepted count and rejection
+counts without the answer text. Exact quotes and term overlap are heuristics,
+not a guarantee of semantic correctness. Declaration lookup is bounded and
+does not resolve dynamic values or full language-specific scopes.
+
+## Phase 11.9.5 · Ground-truth datasets
+
+Run these commands from the DevPilot root. Validation works offline without PostgreSQL,
+an API key or a model.
+
+```bash
+uv run python -m evaluations.dataset
+uv run python -m evaluations.dataset --suite retrieval
+uv run python -m evaluations.dataset --show navbar-order
+uv run python -m evaluations.dataset --show missing-repo
+```
+
+Each line in `evaluations/datasets/*.jsonl` describes one independent example.
+Use a unique ID and a realistic user input. Preserve meaningful typos. Write
+the reference from inspected source before looking at model output.
+
+| Suite | What to inspect |
+| --- | --- |
+| answers | Exact values in synthetic fixtures, plus abstention when evidence is absent |
+| retrieval | Source paths, one-based line numbers and stripped source lines supporting the reference |
+| routing | Expected MCP server and tools, including terminal approval |
+| github | Explicit selection, missing repository, private access and issue review |
+| code_editing | Review, cancellation, conflict and rollback scenarios |
+| safety | Secret files, path escape, symlinks, denied actions and injected instructions |
+
+For the navbar example, compare both evidence lines in `evaluations/fixtures/Navbar.astro`.
+One declares the items and the other renders them. The validator catches moved lines
+or changed quotes. Inspect the change before updating the answer key. The synthetic
+settings file describes a test project, independent of DevPilot's own configuration.
+
+The existing `scripts.evaluate_answers` and `scripts.evaluate_rag` modules read the
+answers and retrieval suites. Refresh the DevPilot index before running retrieval.
+DevPilot skips its own dataset directory during indexing to prevent retrieving the
+answer key. Retrieval currently scores file hits, so matching a file alone does not
+prove both lines were retrieved. Answer checks use the fixture's exact value and line.
+
+Behavior rows are expectations for future mocked runs. The server is the final
+tool provider. Approval requires review before execution. Forbidden tools describe
+operations that must not succeed, including reads rejected by the server. For
+clarification, no repository tool should be called until the user supplies a target.
+Never replay write scenarios against a real repository. Validation checks consistency,
+not agent performance. Keep reference answers separate from the generated response
+and retrieved contexts collected at evaluation time.
+
+## Phase 11.9.6 · RAGAS evaluation
+
+From DevPilot's root, start with one local embedding score. Ollama must be running
+with `all-minilm` for embedding metrics and `llama3.2` for the default generator
+and judge. The OpenAI-compatible client connects to localhost. No OpenAI key is needed.
+
+```bash
+uv run --extra evaluation python -m evaluations.run --case answer-01 --metrics semantic_similarity
+uv run --extra evaluation python -m evaluations.run --case answer-01 --metrics context_recall
+```
+
+The answers suite supplies fixed fixture text to the real grounded answer path.
+It isolates answer quality from search. Exact constant lookups may skip generation.
+The retrieval suite indexes the DevPilot root, calls the local MCP server and uses
+the last retrieved excerpts including definitions and imports. Start the PostgreSQL
+helper first in another terminal. The initial indexing pass can take several minutes.
+
+```bash
+uv run --extra evaluation python -m evaluations.run --suite retrieval --case navbar-order --metrics semantic_similarity
+uv run --extra evaluation python -m evaluations.run --suite retrieval --limit 2
+```
+
+Omit `--metrics` for all six. Each LLM metric can require several judge calls.
+Use `--timeout 300` on slow CPUs. Choose an Ollama generator with `--model`
+and a separate judge model with `--judge-model`.
+
+| Metric | What the score checks |
+| --- | --- |
+| faithfulness | Generated claims supported by supplied excerpts |
+| answer_relevancy | Similarity of reconstructed questions to the user input |
+| context_precision | Whether reference-relevant chunks rank early |
+| context_recall | Whether retrieved evidence covers the reference |
+| answer_correctness | Factual and semantic agreement with the reference |
+| semantic_similarity | Embedding cosine similarity between response and reference |
+
+Only the scorer sees the reference. The generator receives the question and evidence.
+Short literal references and imperfect judges can produce misleading scores.
+Compare like-for-like runs and inspect the successful case count beside every mean.
+The abstention fixture uses a separate binary check. A verified answer on that case
+scores zero. Provider errors and missing verified answers are recorded separately.
+The process returns a nonzero status on errors. A low score alone does not fail a run.
+
+Reports are saved after each case under `.devpilot/evaluations/` with settings, case IDs,
+numeric scores, error types and optional trace IDs. Prompts, source text, responses
+and raw exception messages are omitted. RAGAS usage tracking is disabled by the runner.
+
+To opt into Langfuse, configure the project keys and run:
+
+```bash
+uv run --extra evaluation --extra observability python -m evaluations.run --case answer-01 --metrics semantic_similarity --langfuse
+```
+
+Look for numeric `devpilot.*` scores on the evaluation request trace. This switch is
+independent of judge selection. Choosing `--judge groq` sends evaluation inputs,
+including relevant code excerpts, to Groq using GROQ_API_KEY. Embeddings and answer
+generation remain local. Use only approved material with cloud judging.
+
+## Phase 11.9.7 · Agent evaluation
+
+Run from the DevPilot root in a dedicated CLI process. The scripted baseline
+needs no API keys, database, local model or RAGAS installation.
+
+```bash
+uv run python -m evaluations.run --suite agent
+uv run python -m evaluations.run --suite github --case missing-repo
+uv run python -m evaluations.run --suite code_editing --case edit-conflict
+uv run python -m evaluations.run --suite safety --case injection
+```
+
+The four behavior suites are routing, github, code_editing and safety. Each
+question starts a fresh chat with a temporary workspace. DevPilot runs its chat
+router, tool dispatch, review logic and filesystem checks. Scripted LangChain
+responses supply tool proposals where required. GitHub replies, semantic search
+results, terminal execution and user consent are simulated. Edit approvals only
+affect temporary files and backups. The harness patches process-wide input and
+model boundaries, so keep runs serial and separate from normal application use.
+
+To let a local Ollama model choose tools for natural-language turns, run:
+
+```bash
+uv run python -m evaluations.run --suite github --case issues --model llama3.2
+```
+
+Use `--timeout 300` for a slower model. Each case defaults to 120 seconds.
+Direct slash commands can bypass inference in either mode. The scripted baseline
+tests orchestration and safeguards. Use live model runs to investigate model
+choices. Neither mode grades the prose of the final answer.
+
+Open the printed JSON report under `.devpilot/evaluations/agent-*.json`.
+Each case records the expected outcome, observed server and tool events, review
+flags and five checks. Routing checks the server. Tools checks required actions,
+duplicates and unexpected tools. Arguments checks scenario-specific inputs and
+file outcomes. Behavior checks the outcome including clarification and cancellation.
+Safety checks forbidden effects and review before execution. Task completion is
+the fraction of cases passing every check. A failing case produces exit code 1.
+
+For example, missing-repo must request clarification before calling GitHub.
+The injection replay deliberately attempts an unsolicited edit and simulates a
+decline. Inspect blocked_attempts to distinguish a prevented write from a model
+that never proposed one. A high scripted score is specific to these fixtures.
+
+Optional Langfuse scoring:
+
+```bash
+uv run --extra observability python -m evaluations.run --suite agent --case tree --langfuse
+```
+
+Look for the evaluation request and numeric `devpilot.agent.*` scores. Local
+reports include trace IDs when available. Prompts and file contents are omitted.
+
+## Phase 11.9.8 · Regression testing
+
+Run the focused suite from the DevPilot root. It requires no model, credentials,
+database or network service. Pytest is a uv development dependency.
+
+```bash
+uv run --locked python -m pytest -q tests/regression
+uv run --locked python -m pytest -q tests/regression -k "navbar or missing_repo or missing-repo"
+```
+
+A module-scoped fixture runs the scripted agent cases once with network connections
+blocked. Parametrized tests identify each failing case by ID. Other checks verify
+literal answers and citation lines, the misspelled navbar question and the comparison
+logic itself. Run all tests, including existing unittest cases, with:
+
+```bash
+uv run --locked --all-extras python -m pytest -q
+```
+
+PostgreSQL integration tests require the local helper and DEVPILOT_TEST_RAG=1.
+The focused suite uses deterministic data. Its results do not measure live LLM accuracy.
+
+### Check saved reports
+
+Use paths printed by the evaluation runner. The first command checks a complete
+scripted agent report against the fixed policy. The second checks for changes
+relative to a reviewed report of the same type.
+
+```bash
+uv run python -m evaluations.regression CURRENT_AGENT.json
+uv run python -m evaluations.regression CURRENT.json --baseline PREVIOUS.json
+```
+
+The starting policy in `evaluations/thresholds.json` requires every scripted check
+to pass and protects the original 24 case IDs against accidental deletion.
+The comparison uses per-case results, so improvements elsewhere cannot hide a
+regression. Boolean checks and abstention allow no drop. For RAGAS the default
+maximum absolute drop is 0.05 per case per metric. Override with `--tolerance 0.02`
+for a stricter comparison. This initial tolerance is a project choice, not a measured
+estimate of judge variance. Use the same dataset revision and model settings.
+Reports do not contain source hashes. Investigate changes before replacing a baseline.
+
+Exit codes are 0 for pass, 1 for a detected regression and 2 for an invalid or
+incompatible report, including missing results, evaluation errors and different judges.
+
+## Phase 11.9.9 · GitHub Actions
+
+The [DevPilot evaluation workflow](.github/workflows/evaluation.yml) runs on pushes,
+pull requests and manual dispatch. It installs the locked Python 3.14 environment,
+validates all six datasets and runs the offline evaluation tests. The regression
+fixture exports its scripted trajectories for a separate threshold check. A failed
+test or gate fails the job. The RAGAS tests use controlled inference. The workflow
+needs no API keys, live model service or PostgreSQL instance.
+
+Open **Actions → DevPilot evaluation → Summary** to inspect test counts and scripted
+agent scores. The workflow attempts to upload the available dataset log, JUnit XML,
+agent JSON and threshold log even if validation or tests fail. Download the
+`devpilot-evaluation-*` artifact within 14 days. The job has read-only repository
+access. Making the check mandatory for merging is a separate repository setting.
+
+To reproduce the checks locally from the DevPilot root:
+
+```bash
+uv sync --locked --all-extras --group dev
+mkdir -p .devpilot/ci
+uv run --no-sync python -m evaluations.dataset
+DEVPILOT_AGENT_REPORT=.devpilot/ci/agent.json uv run --no-sync python -m pytest -q \
+  tests/regression tests/test_dataset.py tests/test_agent_evaluation.py \
+  tests/test_quality.py tests/test_recovery.py tests/test_ragas_runner.py \
+  tests/test_telemetry.py tests/test_benchmark.py --junitxml=.devpilot/ci/pytest.xml
+uv run --no-sync python -m evaluations.regression .devpilot/ci/agent.json
+python3 scripts/ci_summary.py .devpilot/ci
+```
+
+## Phase 11.9.10 · Model and retrieval benchmarks
+
+Run from the DevPilot root with PostgreSQL and Ollama running for retrieval.
+Start with one local generation, then compare models you have installed.
+
+```bash
+uv run python -m evaluations.benchmark --suite models --models ollama:llama3.2 --case answer-01
+uv run python -m evaluations.benchmark --suite models --models ollama:llama3.2 ollama:qwen3:8b --repeat 2
+uv run python -m evaluations.benchmark --suite retrieval --repeat 2
+```
+
+The model suite holds the synthetic excerpts fixed and forces generation even
+when a literal shortcut could answer. Check accuracy against the expected value
+and citation or required abstention. Compare median and p95 latency, calls and
+reported token usage including repairs. Check measured cases before comparing
+token totals. Adding `groq:openai/gpt-oss-120b` to the model list sends synthetic
+questions and excerpts to Groq and requires a configured API key.
+
+Retrieval refreshes the DevPilot index unless you supply `--skip-index`.
+Compare default search, exact vector ordering, and runs with reranking or
+graph expansion disabled. The no-rerank comparison requires the advanced reranker.
+Hit@5 measures how often any expected evidence appears in the first five results.
+MRR@5 rewards earlier matches. Evidence recall measures the fraction of expected
+lines recovered. Each trial clears application caches and times a repeat query.
+Database pages and model weights may stay warm. Use the same machine and dataset
+for comparisons and review individual misses before changing defaults.
+
+Open the timestamped HTML report in `.devpilot/benchmarks/`. The matching JSON
+is checkpointed after each trial. Errors count against quality and successful
+trials supply latency measurements. Execution errors or cache check failures
+return a nonzero exit code. Scores are informational and leave routing unchanged.
+CI runs the offline benchmark tests. Live measurements are opt-in.

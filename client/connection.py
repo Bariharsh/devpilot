@@ -10,6 +10,11 @@ from mcp import ClientSession, StdioServerParameters, types
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
+if __package__:
+    from . import telemetry
+else:
+    import telemetry
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -26,6 +31,8 @@ async def transport(http, env, workspace=None, terminal=False):
             module = "servers.terminal_server.server" if terminal else "servers.codebase_server.server"
             env = {"DEVPILOT_WORKSPACE": str(workspace),
                    "DEVPILOT_RAG": os.getenv("DEVPILOT_RAG", "auto")}
+            if not terminal:
+                env.update(telemetry.server_env())
         server = StdioServerParameters(command=sys.executable, cwd=ROOT,
             args=["-m", module], env=env)
         async with stdio_client(server) as streams:

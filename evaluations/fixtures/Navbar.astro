@@ -1,0 +1,16 @@
+---
+// Synthetic navigation fixture for retrieval tests.
+// The declaration and its use are deliberately separated.
+
+const navItems = ['Projects', 'Skills', 'About', 'Contact'];
+---
+
+<header>
+  <a href="/">Demo</a>
+  <nav>
+    <ul>
+      <!-- Render in array order -->
+      {navItems.map((item) => <li>{item}</li>)}
+    </ul>
+  </nav>
+</header>

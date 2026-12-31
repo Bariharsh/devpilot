@@ -8,9 +8,9 @@ import groq
 from langchain_ollama import ChatOllama
 
 if __package__:
-    from . import groq_limits
+    from . import groq_limits, telemetry
 else:
-    import groq_limits
+    import groq_limits, telemetry
 
 cooldowns = {}
 FALLBACK_SECONDS = 45
@@ -24,10 +24,10 @@ class BudgetExceeded(ValueError):
     pass
 
 
-def local_model(coding=False, schema=None, limit=1200):
+def local_model(coding=False, schema=None, limit=1200, *, fallback=False):
     name = os.getenv("DEVPILOT_CODER_MODEL", "qwen3:8b") if coding else "llama3.2"
     return ChatOllama(
-        model=name,
+        model=name, callbacks=telemetry.callbacks("ollama", fallback=fallback),
         base_url="http://127.0.0.1:11434",
         temperature=0,
         reasoning=False,
@@ -41,6 +41,7 @@ class Policy:
     def __init__(self, provider, model, log, coding=False):
         self.provider, self.model, self.log = provider, model, log
         self.coding = coding
+        self.rate_limited = False
         self.automatic = model in (None, "auto")
         configured = os.getenv("DEVPILOT_TOKEN_BUDGET", "")
         self.remaining = (
@@ -81,7 +82,7 @@ class Policy:
             and self.automatic
             and cooldowns.get(key, 0) > time.monotonic()
         ):
-            self.local = True
+            self.local = self.rate_limited = True
         response = None
         if not self.local or self.provider == "ollama":
             try:
@@ -90,9 +91,9 @@ class Policy:
                 cooldowns[key] = time.monotonic() + (groq_limits.retry_after(exc) or 60)
                 if not self.automatic:
                     raise
-                self.local = True
+                self.local = self.rate_limited = True
         if response is None:
-            fallback = local_model(self.coding, schema, limit)
+            fallback = local_model(self.coding, schema, limit, fallback=self.rate_limited)
             self.log(f"↳ Routing inference to local Ollama {fallback.model} "
                      f"(timeout {FALLBACK_SECONDS}s)")
             try:
